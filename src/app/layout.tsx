@@ -4,7 +4,7 @@ import { CartProvider } from "@/context/CartContext";
 import PWAInstall from "@/components/PWAInstall";
 
 export const viewport: Viewport = {
-  themeColor: "#FFFDF9",
+  themeColor: "#FFFFFF",
   width: "device-width",
   initialScale: 1,
   maximumScale: 1,

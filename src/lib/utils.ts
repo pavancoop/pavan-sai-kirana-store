@@ -19,6 +19,7 @@ export function groupProductsByName(products: Product[]): ProductGroup[] {
         imageUrl: product.imageUrl,
         imageSource: product.imageSource,
         imageStatus: product.imageStatus,
+        sellingMode: product.sellingMode || 'PACKAGED',
         variants: [],
         minPrice: product.sellingPrice,
         maxDiscount: product.discount,
@@ -27,6 +28,9 @@ export function groupProductsByName(products: Product[]): ProductGroup[] {
 
     const group = groups.get(groupKey)!;
     group.variants.push(product);
+    if (product.sellingMode === 'LOOSE') {
+      group.sellingMode = 'LOOSE';
+    }
     
     // Update min price and max discount
     if (product.sellingPrice < group.minPrice) group.minPrice = product.sellingPrice;

@@ -9,13 +9,13 @@ interface CategoryFilterProps {
 
 export default function CategoryFilter({ selectedCategory, onCategoryChange }: CategoryFilterProps) {
   return (
-    <div className="flex gap-2.5 overflow-x-auto pb-2 scrollbar-hide -mx-4 px-4 sm:mx-0 sm:px-0">
+    <div className="flex gap-2 overflow-x-auto pb-1.5 scrollbar-hide -mx-3 px-3 sm:mx-0 sm:px-0">
       <button
         onClick={() => onCategoryChange(null)}
-        className={`px-3.5 py-2 rounded-full text-xs font-bold whitespace-nowrap transition-all flex items-center gap-1.5 shrink-0 ${
+        className={`px-3.5 py-1.5 rounded-full text-xs font-bold whitespace-nowrap transition-all flex items-center gap-1.5 shrink-0 ${
           selectedCategory === null
-            ? 'bg-[#F98866] text-white shadow-sm ring-2 ring-[#F98866]/30'
-            : 'bg-white text-stone-700 hover:bg-orange-50 border border-orange-100/80'
+            ? 'bg-[#0C831F] text-white shadow-xs'
+            : 'bg-[#F1F5F9] text-[#475569] hover:text-[#0F172A] hover:bg-[#E2E8F0]/70 border border-[#E2E8F0]'
         }`}
       >
         <span>🏪</span>
@@ -28,10 +28,10 @@ export default function CategoryFilter({ selectedCategory, onCategoryChange }: C
           <button
             key={category.id}
             onClick={() => onCategoryChange(category.id === selectedCategory ? null : category.id)}
-            className={`px-3.5 py-2 rounded-full text-xs font-bold whitespace-nowrap transition-all flex items-center gap-1.5 shrink-0 ${
+            className={`px-3.5 py-1.5 rounded-full text-xs font-bold whitespace-nowrap transition-all flex items-center gap-1.5 shrink-0 ${
               selectedCategory === category.id
-                ? 'bg-[#F98866] text-white shadow-sm ring-2 ring-[#F98866]/30'
-                : 'bg-white text-stone-700 hover:bg-orange-50 border border-orange-100/80'
+                ? 'bg-[#0C831F] text-white shadow-xs'
+                : 'bg-[#F1F5F9] text-[#475569] hover:text-[#0F172A] hover:bg-[#E2E8F0]/70 border border-[#E2E8F0]'
             }`}
           >
             <span>{category.icon}</span>

@@ -2,11 +2,18 @@
 
 import { useEffect, useState, useRef, useMemo } from 'react';
 import { getProducts, deleteProduct, deleteAllProducts, seedDemoProducts, saveProductGroup } from '@/lib/productService';
-import { parseAndImportCSV, CSV_HEADERS } from '@/lib/importService';
-import { Product, ProductGroup } from '@/types';
+import { getOrders } from '@/lib/orderService';
+import { getProductCostSummaries, getStockBatches } from '@/lib/inventoryService';
+import { downloadCatalogWorkbook, parseCatalogUploadFile } from '@/lib/excelCatalogService';
+import { CatalogImportPreview } from '@/lib/excelCatalogUtils';
+import { Order, Product, ProductCostSummary, ProductGroup, StockBatch } from '@/types';
 import { isFirebaseConfigured } from '@/lib/firebase';
 import ProductFormDialog from '@/components/admin/ProductFormDialog';
+import QuickRestockModal from '@/components/admin/QuickRestockModal';
+import CatalogImportModal from '@/components/admin/CatalogImportModal';
+import BulkPhotoScanModal from '@/components/admin/BulkPhotoScanModal';
 import { formatPrice, groupProductsByName } from '@/lib/utils';
+import { getInventoryTargetsFromGroups, getTargetInfoForVariant, InventoryTargetInfo } from '@/lib/inventoryUtils';
 import { resolveProductImage } from '@/lib/imageResolver';
 
 export default function AdminProductsPage() {
@@ -16,12 +23,29 @@ export default function AdminProductsPage() {
   const [error, setError] = useState<string | null>(null);
   const [isSeeding, setIsSeeding] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
   const [isDeletingAll, setIsDeletingAll] = useState(false);
   const [firebaseConfigured, setFirebaseConfigured] = useState(true);
   
   const [editingGroup, setEditingGroup] = useState<ProductGroup | undefined>();
   const [isFormOpen, setIsFormOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const [importPreview, setImportPreview] = useState<CatalogImportPreview | null>(null);
+  const [importFileName, setImportFileName] = useState('');
+  const [isAiScanOpen, setIsAiScanOpen] = useState(false);
+
+  const existingSubcategories = useMemo(() => {
+    return Array.from(new Set(products.map(p => (p.subcategory || '').trim()).filter(Boolean))).sort();
+  }, [products]);
+
+  const [restockOpen, setRestockOpen] = useState(false);
+  const [restockTarget, setRestockTarget] = useState<InventoryTargetInfo | null>(null);
+  const [restockSearch, setRestockSearch] = useState('');
+  const [invOrders, setInvOrders] = useState<Order[]>([]);
+  const [invBatches, setInvBatches] = useState<StockBatch[]>([]);
+  const [invSummaries, setInvSummaries] = useState<Map<string, ProductCostSummary>>(new Map());
+  const [isLoadingRestock, setIsLoadingRestock] = useState(false);
 
   const fetchProducts = async () => {
     try {
@@ -42,7 +66,25 @@ export default function AdminProductsPage() {
   };
 
   useEffect(() => {
-    fetchProducts();
+    let cancelled = false;
+    (async () => {
+      try {
+        if (!isFirebaseConfigured()) {
+          if (!cancelled) setFirebaseConfigured(false);
+          return;
+        }
+        const fetched = await getProducts();
+        if (!cancelled) setProducts(fetched);
+      } catch (err) {
+        console.error('Failed to fetch products:', err);
+        if (!cancelled) setError('Could not load products.');
+      } finally {
+        if (!cancelled) setIsLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleSeed = async () => {
@@ -65,35 +107,40 @@ export default function AdminProductsPage() {
 
     setIsImporting(true);
     try {
-      const result = await parseAndImportCSV(file);
-      if (result.success) {
-        alert(`Successfully imported ${result.importedCount} products!`);
-      } else {
-        alert(`Import partially failed.\nImported: ${result.importedCount}\nErrors: ${result.errors.length}\nCheck console for details.`);
-        console.error('Import errors:', result.errors);
-      }
-      await fetchProducts();
+      const preview = await parseCatalogUploadFile(file, products);
+      setImportFileName(file.name);
+      setImportPreview(preview);
     } catch (err) {
       console.error(err);
-      alert('A critical error occurred during import.');
+      alert('Could not read Excel/CSV file. Please use the .xlsx template or exported catalog.');
     } finally {
       setIsImporting(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
-  const downloadTemplate = () => {
-    const csvContent = CSV_HEADERS.join(',') + '\n' +
-      '"Apple","Fresh","Fruits","","120","150","1","kg","","apple, fresh, fruit","true"';
-    
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', 'products_template.csv');
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  const handleDownloadTemplate = async () => {
+    try {
+      setIsExporting(true);
+      await downloadCatalogWorkbook(products, 'TEMPLATE');
+    } catch (err) {
+      console.error(err);
+      alert('Failed to generate Excel template.');
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const handleExportCatalog = async () => {
+    try {
+      setIsExporting(true);
+      await downloadCatalogWorkbook(products, 'EXPORT');
+    } catch (err) {
+      console.error(err);
+      alert('Failed to export catalog to Excel.');
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   const handleSaveGroup = async (baseDetails: Partial<Product>, variants: Product[], deletedIds: string[]) => {
@@ -145,6 +192,44 @@ export default function AdminProductsPage() {
     return groupProductsByName(filtered);
   }, [products, searchQuery]);
 
+  const allGroups = useMemo(() => groupProductsByName(products), [products]);
+  const allTargets = useMemo(() => getInventoryTargetsFromGroups(allGroups), [allGroups]);
+  const productsById = useMemo(() => {
+    const map = new Map<string, Product>();
+    products.forEach(p => map.set(p.id, p));
+    return map;
+  }, [products]);
+
+  const handleOpenRestock = async (group: ProductGroup) => {
+    setIsLoadingRestock(true);
+    try {
+      const [ordersData, batchesData, summariesData] = await Promise.all([
+        getOrders(),
+        getStockBatches(),
+        getProductCostSummaries(),
+      ]);
+      setInvOrders(ordersData);
+      setInvBatches(batchesData);
+      setInvSummaries(summariesData);
+
+      const isLoose = group.sellingMode === 'LOOSE' || group.variants.some(v => v.sellingMode === 'LOOSE');
+      if (isLoose || group.variants.length === 1) {
+        const target = getTargetInfoForVariant(group.variants[0], group.variants);
+        setRestockTarget(target);
+        setRestockSearch('');
+      } else {
+        setRestockTarget(null);
+        setRestockSearch(group.name);
+      }
+      setRestockOpen(true);
+    } catch (err) {
+      console.error('Failed to open restock dialog:', err);
+      alert('Could not load inventory batches. Check Firestore permissions.');
+    } finally {
+      setIsLoadingRestock(false);
+    }
+  };
+
   if (!firebaseConfigured) {
     return (
       <div className="space-y-6">
@@ -167,20 +252,20 @@ export default function AdminProductsPage() {
     <div className="space-y-6">
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-extrabold text-slate-900">Products</h1>
-          <p className="text-slate-500 text-sm mt-1">Manage your catalog and inventory</p>
+          <h1 className="text-2xl font-extrabold text-[#0F172A]">Products</h1>
+          <p className="text-[#64748B] text-sm mt-1">Manage your catalog and inventory</p>
         </div>
         
         <div className="flex flex-col sm:flex-row gap-3">
           {/* Search Bar */}
-          <div className="relative max-w-sm w-full">
-            <svg className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" /></svg>
+          <div className="relative w-full sm:w-64 shrink-0">
+            <svg className="absolute left-3 top-3 w-4 h-4 text-[#64748B] pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" /></svg>
             <input 
               type="text" 
               placeholder="Search products..." 
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-9 pr-4 py-2 bg-white border border-stone-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#F98866]"
+              className="w-full pl-9 pr-4 py-2 bg-white border border-[#E2E8F0] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:ring-2 focus:ring-[#0C831F]"
             />
           </div>
 
@@ -188,39 +273,57 @@ export default function AdminProductsPage() {
             <button 
               onClick={fetchProducts}
               disabled={isLoading}
-              className="px-4 py-2 bg-white border border-stone-200 text-sm font-bold text-slate-700 rounded-lg hover:bg-stone-50 shadow-sm disabled:opacity-50"
+              className="px-3.5 py-2 bg-white border border-[#E2E8F0] text-sm font-bold text-[#0F172A] rounded-full hover:bg-[#F8FAFC] shadow-2xs disabled:opacity-50"
             >
               Refresh
+            </button>
+
+            <button 
+              disabled={isExporting || products.length === 0}
+              onClick={handleExportCatalog}
+              className="px-3.5 py-2 bg-white text-[#0F172A] border border-[#E2E8F0] text-sm font-bold rounded-full hover:bg-[#F8FAFC] shadow-2xs disabled:opacity-50"
+            >
+              {isExporting ? 'Exporting...' : 'Export (.xlsx)'}
             </button>
             
             <button 
               disabled={isImporting}
               onClick={() => fileInputRef.current?.click()}
-              className="px-4 py-2 bg-stone-100 text-stone-700 border border-stone-300 text-sm font-bold rounded-lg hover:bg-stone-200 shadow-sm flex items-center gap-2"
+              className="px-3.5 py-2 bg-white text-[#0F172A] border border-[#E2E8F0] text-sm font-bold rounded-full hover:bg-[#F8FAFC] shadow-2xs flex items-center gap-1.5"
             >
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" /></svg>
-              {isImporting ? 'Importing...' : 'Import CSV'}
+              {isImporting ? 'Reading...' : 'Import Excel'}
             </button>
             <input 
               type="file" 
-              accept=".csv" 
+              accept=".xlsx,.xls,.csv" 
               className="hidden" 
               ref={fileInputRef} 
               onChange={handleFileUpload} 
             />
             
             <button 
-              onClick={downloadTemplate} 
-              className="text-xs font-bold text-slate-500 hover:text-[#F98866] underline decoration-stone-300 hover:decoration-[#F98866] underline-offset-4 hidden lg:block"
+              onClick={handleDownloadTemplate}
+              disabled={isExporting}
+              className="text-xs font-bold text-[#64748B] hover:text-[#EA580C] underline decoration-[#CBD5E1] hover:decoration-[#EA580C] underline-offset-4 px-1"
             >
-              Template
+              Template (.xlsx)
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsAiScanOpen(true)}
+              className="px-3.5 py-2 bg-white text-[#EA580C] border border-[#F97316] text-sm font-extrabold rounded-full hover:bg-[#FFF7ED] shadow-2xs flex items-center gap-1.5"
+            >
+              <span>📸</span>
+              <span>AI Photo Scan</span>
             </button>
 
             {products.length > 0 && (
               <button 
                 onClick={handleDeleteAll}
                 disabled={isDeletingAll}
-                className="px-4 py-2 bg-red-50 text-red-600 border border-red-200 text-sm font-bold rounded-lg hover:bg-red-100 shadow-sm flex items-center gap-2 disabled:opacity-50"
+                className="px-3.5 py-2 bg-red-50 text-red-600 border border-red-200 text-sm font-bold rounded-full hover:bg-red-100 shadow-2xs flex items-center gap-2 disabled:opacity-50"
               >
                 {isDeletingAll ? 'Deleting...' : 'Delete All'}
               </button>
@@ -230,7 +333,7 @@ export default function AdminProductsPage() {
               <button 
                 onClick={handleSeed}
                 disabled={isSeeding}
-                className="px-4 py-2 bg-amber-100 text-amber-800 text-sm font-bold rounded-lg hover:bg-amber-200 shadow-sm"
+                className="px-4 py-2 bg-[#FFF7ED] text-[#C2410C] border border-[#FED7AA] text-sm font-bold rounded-full hover:bg-[#FFEDD5] shadow-2xs"
               >
                 {isSeeding ? 'Loading...' : 'Demo Data'}
               </button>
@@ -241,7 +344,7 @@ export default function AdminProductsPage() {
                 setEditingGroup(undefined);
                 setIsFormOpen(true);
               }}
-              className="px-4 py-2 bg-[#F98866] text-white text-sm font-bold rounded-lg hover:bg-[#e56b46] shadow-sm flex items-center gap-2"
+              className="px-4 py-2 bg-[#0C831F] text-white text-sm font-bold rounded-full hover:bg-[#076316] shadow-xs flex items-center gap-1.5"
             >
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 4v16m8-8H4" /></svg>
               Add Product
@@ -253,67 +356,74 @@ export default function AdminProductsPage() {
       {error ? (
         <div className="bg-red-50 p-4 rounded-xl text-red-800 text-sm">{error}</div>
       ) : isLoading && products.length === 0 ? (
-        <div className="bg-white rounded-2xl border border-stone-200 p-12 text-center text-slate-500">
+        <div className="bg-white rounded-2xl border border-[#E2E8F0] p-12 text-center text-[#64748B]">
           Loading products...
         </div>
       ) : products.length === 0 ? (
-        <div className="bg-white rounded-2xl border border-stone-200 p-12 text-center">
+        <div className="bg-white rounded-2xl border border-[#E2E8F0] p-12 text-center">
           <div className="text-4xl mb-4">🛒</div>
-          <h3 className="text-lg font-bold text-slate-800">No Products Yet</h3>
-          <p className="text-slate-500 mt-1">Add your first product or load demo data.</p>
+          <h3 className="text-lg font-bold text-[#0F172A]">No Products Yet</h3>
+          <p className="text-[#64748B] mt-1">Add your first product or load demo data.</p>
         </div>
       ) : (
-        <div className="bg-white rounded-2xl border border-stone-200 shadow-sm overflow-hidden">
+        <div className="bg-white rounded-2xl border border-[#E2E8F0] shadow-xs overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm whitespace-nowrap">
-              <thead className="bg-stone-50 text-slate-500 border-b border-stone-200">
+              <thead className="bg-[#F8FAFC] text-[#64748B] border-b border-[#E2E8F0]">
                 <tr>
-                  <th className="p-4 font-semibold">Product</th>
-                  <th className="p-4 font-semibold">Category</th>
-                  <th className="p-4 font-semibold text-right">Price</th>
-                  <th className="p-4 font-semibold text-center">Status</th>
-                  <th className="p-4 font-semibold text-right">Actions</th>
+                  <th className="p-4 font-bold text-xs uppercase tracking-wider">Product</th>
+                  <th className="p-4 font-bold text-xs uppercase tracking-wider">Category</th>
+                  <th className="p-4 font-bold text-xs uppercase tracking-wider text-right">Price</th>
+                  <th className="p-4 font-bold text-xs uppercase tracking-wider text-center">Status</th>
+                  <th className="p-4 font-bold text-xs uppercase tracking-wider text-right">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-stone-200">
+              <tbody className="divide-y divide-[#E2E8F0]">
                 {filteredGroups.map((group) => {
                   const resolvedImage = resolveProductImage(group);
                   return (
-                  <tr key={group.id} className="hover:bg-stone-50 transition-colors">
+                  <tr key={group.id} className="hover:bg-[#F8FAFC] transition-colors">
                     <td className="p-4 flex items-center gap-3">
-                      <div className="w-10 h-10 rounded bg-stone-100 flex items-center justify-center shrink-0 overflow-hidden">
+                      <div className="w-10 h-10 rounded-lg bg-[#F1F5F9] border border-[#E2E8F0] flex items-center justify-center shrink-0 overflow-hidden p-0.5">
                         {resolvedImage.type === 'image' ? (
-                          <img src={resolvedImage.src} alt={group.name} className="w-full h-full object-cover" />
+                          <img src={resolvedImage.src} alt={group.name} className="w-full h-full object-contain rounded" />
                         ) : (
                           <span className="text-xl">{resolvedImage.src}</span>
                         )}
                       </div>
                       <div>
-                        <div className="font-medium text-slate-900">{group.name}</div>
-                        <div className="text-xs text-slate-500">{group.variants.length} Variant{group.variants.length !== 1 ? 's' : ''}</div>
+                        <div className="font-bold text-[#0F172A]">{group.name}</div>
+                        <div className="text-xs text-[#64748B]">{group.variants.length} Variant{group.variants.length !== 1 ? 's' : ''}</div>
                       </div>
                     </td>
                     <td className="p-4">
-                      <span className="px-2 py-1 bg-stone-100 rounded text-xs">{group.category}</span>
+                      <span className="px-2.5 py-1 bg-[#F1F5F9] border border-[#E2E8F0] text-[#475569] font-semibold rounded-full text-xs">{group.category}</span>
                     </td>
-                    <td className="p-4 text-right font-bold text-slate-900">
+                    <td className="p-4 text-right font-extrabold text-[#0F172A]">
                       From {formatPrice(group.minPrice)}
                     </td>
                     <td className="p-4 text-center">
-                      <span className="inline-flex px-2 py-1 rounded-md text-[10px] font-extrabold uppercase tracking-wider bg-stone-100 text-stone-600">
+                      <span className="inline-flex px-2 py-1 rounded-full text-[10px] font-extrabold uppercase tracking-wider bg-[#F1F5F9] text-[#475569]">
                         Group
                       </span>
                     </td>
                     <td className="p-4 text-right space-x-2">
                       <button 
+                        onClick={() => handleOpenRestock(group)}
+                        disabled={isLoadingRestock}
+                        className="px-3 py-1 bg-white border border-[#0C831F] text-[#0C831F] hover:bg-[#ECFDF5] rounded-lg text-xs font-extrabold transition-colors disabled:opacity-50"
+                      >
+                        + Restock
+                      </button>
+                      <button 
                         onClick={() => { setEditingGroup(group); setIsFormOpen(true); }}
-                        className="text-indigo-600 hover:text-indigo-900 font-medium"
+                        className="px-2.5 py-1 bg-[#F1F5F9] hover:bg-[#E2E8F0] text-[#0F172A] rounded-lg text-xs font-bold"
                       >
                         Edit
                       </button>
                       <button 
                         onClick={() => handleDeleteGroup(group)}
-                        className="text-red-600 hover:text-red-900 font-medium"
+                        className="text-red-600 hover:text-red-800 text-xs font-bold px-1.5"
                       >
                         Delete All
                       </button>
@@ -328,9 +438,54 @@ export default function AdminProductsPage() {
 
       {isFormOpen && (
         <ProductFormDialog 
-          group={editingGroup} 
+          group={editingGroup}
+          existingSubcategories={existingSubcategories}
           onClose={() => { setIsFormOpen(false); setEditingGroup(undefined); }} 
           onSave={handleSaveGroup} 
+        />
+      )}
+
+      {isAiScanOpen && (
+        <BulkPhotoScanModal
+          existingProducts={products}
+          existingSubcategories={existingSubcategories}
+          onClose={() => setIsAiScanOpen(false)}
+          onSaved={fetchProducts}
+        />
+      )}
+
+      {restockOpen && (
+        <QuickRestockModal
+          targets={allTargets}
+          batches={invBatches}
+          orders={invOrders}
+          productsById={productsById}
+          costSummaries={invSummaries}
+          initialTarget={restockTarget}
+          initialSearch={restockSearch}
+          onClose={() => {
+            setRestockOpen(false);
+            setRestockTarget(null);
+            setRestockSearch('');
+          }}
+          onSaved={fetchProducts}
+        />
+      )}
+
+      {importPreview && (
+        <CatalogImportModal
+          fileName={importFileName}
+          preview={importPreview}
+          onClose={() => {
+            setImportPreview(null);
+            setImportFileName('');
+          }}
+          onApplied={async ({ created, updated }) => {
+            setImportPreview(null);
+            setImportFileName('');
+            await fetchProducts();
+            alert(`Catalog import complete! Created: ${created}, Updated: ${updated}.`);
+          }}
         />
       )}
     </div>

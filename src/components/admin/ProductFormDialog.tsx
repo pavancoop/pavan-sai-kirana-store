@@ -1,25 +1,34 @@
 import { useState, useRef } from 'react';
 import { Product, ProductGroup } from '@/types';
 import { uploadProductImage } from '@/lib/imageService';
+import { extractProductDetailsFromImages } from '@/lib/aiProductScanner';
 import { categories } from '@/data/categories';
 
 interface ProductFormDialogGroupProps {
   group?: ProductGroup;
+  existingSubcategories?: string[];
   onClose: () => void;
   onSave: (baseDetails: Partial<Product>, variants: Product[], deletedIds: string[]) => Promise<void>;
 }
 
-export default function ProductFormDialog({ group, onClose, onSave }: ProductFormDialogGroupProps) {
+export default function ProductFormDialog({ group, existingSubcategories = [], onClose, onSave }: ProductFormDialogGroupProps) {
   const [isSaving, setIsSaving] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [imageMode, setImageMode] = useState<'upload' | 'url'>('upload');
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const [scanFiles, setScanFiles] = useState<File[]>([]);
+  const [scanHint, setScanHint] = useState('');
+  const [isScanning, setIsScanning] = useState(false);
+  const [scanMessage, setScanMessage] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const scanInputRef = useRef<HTMLInputElement>(null);
   
   // Base details that apply to the whole group
   const [baseData, setBaseData] = useState({
     name: group?.name || '',
     brand: group?.brand || '',
-    category: group?.category || 'Staples',
+    category: group?.category || '',
     subcategory: group?.variants?.[0]?.subcategory || '',
     image: group?.image || '', 
     imageUrl: group?.imageUrl || group?.image || '',
@@ -151,6 +160,71 @@ export default function ProductFormDialog({ group, onClose, onSave }: ProductFor
     }));
   };
 
+  const handleAiScan = async () => {
+    if (scanFiles.length === 0 && !scanHint.trim()) {
+      setScanError('Select at least 1 product photo or type a product name hint.');
+      return;
+    }
+
+    setIsScanning(true);
+    setScanError(null);
+    setScanMessage(null);
+
+    try {
+      const [extracted, uploadedPrimaryUrl] = await Promise.all([
+        extractProductDetailsFromImages({
+          files: scanFiles,
+          hintName: scanHint,
+          existingSubcategories,
+        }),
+        scanFiles[0] && !baseData.imageUrl
+          ? uploadProductImage(scanFiles[0]).catch(() => '')
+          : Promise.resolve(''),
+      ]);
+
+      setBaseData(prev => ({
+        ...prev,
+        name: extracted.name || prev.name,
+        brand: extracted.brand || prev.brand,
+        category: extracted.category || prev.category,
+        subcategory: extracted.subcategory || prev.subcategory,
+        sellingMode: extracted.sellingMode || prev.sellingMode,
+        description: extracted.description || prev.description,
+        searchKeywords:
+          extracted.searchKeywords.length > 0
+            ? extracted.searchKeywords.join(', ')
+            : prev.searchKeywords,
+        imageUrl: uploadedPrimaryUrl || prev.imageUrl,
+        image: uploadedPrimaryUrl || prev.image,
+        imageSource: uploadedPrimaryUrl ? 'CLOUDINARY' : prev.imageSource,
+        imageStatus: uploadedPrimaryUrl ? 'REAL_IMAGE' : prev.imageStatus,
+      }));
+
+      setVariants(prev => {
+        if (prev.length === 0) return prev;
+        const next = [...prev];
+        next[0] = {
+          ...next[0],
+          weight: extracted.weight || next[0].weight,
+          unit: extracted.unit || next[0].unit,
+          mrp: extracted.mrp > 0 ? extracted.mrp : next[0].mrp,
+          sellingPrice: extracted.sellingPrice > 0 ? extracted.sellingPrice : next[0].sellingPrice,
+        };
+        return next;
+      });
+
+      setScanMessage(
+        extracted.confidenceNote
+          ? `Auto-filled! Note: ${extracted.confidenceNote}`
+          : 'Auto-filled details from package scan. Please review before saving.'
+      );
+    } catch (err: unknown) {
+      setScanError(err instanceof Error ? err.message : 'Failed to scan product image.');
+    } finally {
+      setIsScanning(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSaving(true);
@@ -212,6 +286,72 @@ export default function ProductFormDialog({ group, onClose, onSave }: ProductFor
         </div>
 
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-4 sm:p-6">
+          {/* AI Photo Scan Auto-Fill Box */}
+          <div className="mb-6 bg-gradient-to-r from-orange-50 to-amber-50/70 border border-orange-200 rounded-xl p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900">
+                  ✨ Auto-Fill from Pack Photo(s) or Name
+                </h3>
+                <p className="text-xs text-slate-600">
+                  Upload front &amp; back/MRP photos (or type a product name) to fill Name, Brand, Category, Weight, and MRP automatically.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleAiScan}
+                disabled={isScanning || (scanFiles.length === 0 && !scanHint.trim())}
+                className="px-4 py-2 bg-[#F98866] hover:bg-[#e56b46] text-white text-xs font-extrabold rounded-lg shadow-xs disabled:opacity-50 shrink-0"
+              >
+                {isScanning ? 'Scanning with AI...' : 'Scan & Auto-Fill'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <input
+                  ref={scanInputRef}
+                  type="file"
+                  accept="image/jpeg,image/jpg,image/png,image/webp"
+                  multiple
+                  onChange={(e) => {
+                    const list = Array.from(e.target.files || []).slice(0, 3);
+                    setScanFiles(list);
+                    setScanError(null);
+                  }}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => scanInputRef.current?.click()}
+                  className="w-full px-3 py-2 bg-white border border-orange-200 rounded-lg text-xs font-bold text-slate-700 hover:bg-orange-50 text-left truncate"
+                >
+                  {scanFiles.length > 0
+                    ? `${scanFiles.length} photo${scanFiles.length > 1 ? 's' : ''} selected (${scanFiles.map((f) => f.name).join(', ')})`
+                    : '📷 Choose 1–3 Pack Photos (Front / MRP Label)'}
+                </button>
+              </div>
+              <input
+                type="text"
+                placeholder="Optional name hint (e.g. Freedom Sunflower Oil 1L)"
+                value={scanHint}
+                onChange={(e) => setScanHint(e.target.value)}
+                className="w-full px-3 py-2 bg-white border border-orange-200 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-[#F98866]"
+              />
+            </div>
+
+            {scanError && (
+              <div className="text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                {scanError}
+              </div>
+            )}
+            {scanMessage && (
+              <div className="text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+                {scanMessage}
+              </div>
+            )}
+          </div>
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
             <div className="space-y-4">
               <h3 className="font-bold text-lg border-b pb-2">Base Details</h3>
@@ -235,7 +375,12 @@ export default function ProductFormDialog({ group, onClose, onSave }: ProductFor
                 </div>
                 <div>
                   <label className="block text-sm font-bold text-slate-700 mb-1">Subcategory</label>
-                  <input type="text" name="subcategory" value={baseData.subcategory} onChange={handleBaseChange} className="w-full border-stone-300 rounded-lg p-2 text-sm" placeholder="e.g., Rice" />
+                  <input type="text" name="subcategory" list="form-subcategories" value={baseData.subcategory} onChange={handleBaseChange} className="w-full border-stone-300 rounded-lg p-2 text-sm" placeholder="e.g., rice, tea, atta" />
+                  <datalist id="form-subcategories">
+                    {existingSubcategories.map((sub) => (
+                      <option key={sub} value={sub} />
+                    ))}
+                  </datalist>
                 </div>
                 <div>
                   <label className="block text-sm font-bold text-slate-700 mb-1">Selling Mode</label>

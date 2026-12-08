@@ -9,10 +9,11 @@ import { resolveProductImage } from '@/lib/imageResolver';
 
 interface ProductCardProps {
   product: ProductGroup; // Passed a ProductGroup now
+  onViewCart?: () => void;
 }
 
-export default function ProductCard({ product: group }: ProductCardProps) {
-  const { addItem, incrementItem, decrementItem, getItemQuantity } = useCart();
+export default function ProductCard({ product: group, onViewCart }: ProductCardProps) {
+  const { state, addItem, incrementItem, decrementItem, getItemQuantity } = useCart();
   const [showVariantModal, setShowVariantModal] = useState(false);
 
   const hasMultipleVariants = group.variants.length > 1;
@@ -24,8 +25,7 @@ export default function ProductCard({ product: group }: ProductCardProps) {
 
   const [selectedVariant, setSelectedVariant] = useState<Product>(sortedVariants[0]);
 
-  // Calculate total quantity of all variants of this product in cart
-  const totalQuantityInCart = group.variants.reduce((total, v) => total + getItemQuantity(v.id), 0);
+  const selectedQuantity = getItemQuantity(selectedVariant.id);
 
   // Consider it out of stock only if ALL variants are out of stock
   const isOutOfStock = group.variants.every(v => v.stockStatus === 'out_of_stock');
@@ -33,10 +33,10 @@ export default function ProductCard({ product: group }: ProductCardProps) {
   const isVariantOutOfStock = selectedVariant.stockStatus === 'out_of_stock';
 
   const handleAddClick = () => {
-    if (hasMultipleVariants) {
+    const shouldOpenPopupWithSelected = hasMultipleVariants && state.totalItems > 0;
+    addItem(selectedVariant);
+    if (shouldOpenPopupWithSelected) {
       setShowVariantModal(true);
-    } else {
-      addItem(selectedVariant);
     }
   };
 
@@ -44,41 +44,44 @@ export default function ProductCard({ product: group }: ProductCardProps) {
 
   return (
     <>
-      <div className={`bg-white rounded-xl sm:rounded-2xl border border-orange-100/90 shadow-sm hover:shadow-md transition-shadow p-2.5 sm:p-4 flex flex-col justify-between relative group ${isOutOfStock ? 'opacity-60' : ''}`}>
-        {/* Discount Pill */}
+      <div
+        onClick={() => setShowVariantModal(true)}
+        className={`bg-white rounded-xl sm:rounded-2xl border border-[#E2E8F0] shadow-xs hover:shadow-md transition-all p-2.5 sm:p-3.5 flex flex-col justify-between relative group cursor-pointer ${isOutOfStock ? 'opacity-60' : ''}`}
+      >
+        {/* Saffron Discount Pill */}
         {selectedVariant.discount > 0 && (
-          <div className="absolute top-3 left-3 bg-emerald-700 text-white text-[10px] font-extrabold px-2 py-0.5 rounded-md shadow-xs z-10">
+          <div className="absolute top-2.5 left-2.5 bg-[#F97316] text-white text-[10px] font-extrabold px-1.5 py-0.5 rounded-md shadow-xs z-10">
             {selectedVariant.discount}% OFF
           </div>
         )}
 
         {/* Out of Stock Badge */}
         {isVariantOutOfStock && !isOutOfStock && (
-          <div className="absolute top-3 right-3 bg-red-500 text-white text-[10px] font-extrabold px-2 py-0.5 rounded-md z-10">
+          <div className="absolute top-2.5 right-2.5 bg-red-600 text-white text-[10px] font-extrabold px-2 py-0.5 rounded-md z-10">
             Sold Out
           </div>
         )}
         {isOutOfStock && (
-          <div className="absolute top-3 right-3 bg-red-500 text-white text-[10px] font-extrabold px-2 py-0.5 rounded-md z-10">
+          <div className="absolute top-2.5 right-2.5 bg-red-600 text-white text-[10px] font-extrabold px-2 py-0.5 rounded-md z-10">
             Out of Stock
           </div>
         )}
 
-        {/* Product Visual / Icon Box */}
-        <div className="w-full aspect-[4/3] sm:aspect-square max-h-24 sm:max-h-36 rounded-lg sm:rounded-xl bg-gradient-to-b from-[#FFFDF9] to-[#FFF2D7]/40 flex items-center justify-center overflow-hidden mb-2 sm:mb-3 border border-orange-50 select-none relative">
+        {/* Product Visual / Studio Container */}
+        <div className="w-full aspect-[4/3] sm:aspect-square max-h-28 sm:max-h-36 rounded-xl bg-[#F8FAFC] flex items-center justify-center overflow-hidden mb-2 sm:mb-2.5 border border-[#E2E8F0]/70 select-none relative p-1.5">
           {resolvedImage.type === 'image' ? (
             <>
               <img 
                 src={resolvedImage.src} 
                 alt={group.name} 
-                className={`w-full h-full object-cover transition-all duration-500 ${group.additionalImages && group.additionalImages.length > 0 ? 'group-hover:opacity-0' : 'group-hover:scale-105'}`} 
+                className={`w-full h-full object-contain rounded-lg transition-all duration-500 ${group.additionalImages && group.additionalImages.length > 0 ? 'group-hover:opacity-0' : 'group-hover:scale-105'}`} 
                 loading="lazy" 
               />
               {group.additionalImages && group.additionalImages.length > 0 && (
                 <img 
                   src={group.additionalImages[0]} 
                   alt={`${group.name} alternate`} 
-                  className="w-full h-full object-cover transition-all duration-500 absolute inset-0 opacity-0 group-hover:opacity-100 group-hover:scale-105" 
+                  className="w-full h-full object-contain rounded-lg transition-all duration-500 absolute inset-0 p-1.5 opacity-0 group-hover:opacity-100 group-hover:scale-105" 
                   loading="lazy" 
                 />
               )}
@@ -89,89 +92,110 @@ export default function ProductCard({ product: group }: ProductCardProps) {
         </div>
 
         {/* Product Content */}
-        <div className="space-y-1.5 flex-1">
-          {/* Brand */}
-          <div className="text-[10px] sm:text-[11px] font-bold tracking-wider text-slate-400 uppercase line-clamp-1">
-            {group.brand || 'Local'}
-          </div>
-
-          {/* Product Name */}
-          <h4 className="text-xs sm:text-sm font-extrabold text-slate-900 leading-snug line-clamp-2" title={group.name}>
-            {group.name}
-          </h4>
-
+        <div className="space-y-1 flex-1">
           {/* Weight Variant Chips */}
-          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+          <div className="flex flex-wrap items-center gap-1 pb-0.5">
             {hasMultipleVariants ? (
               sortedVariants.map((variant) => {
                 const isSelected = selectedVariant.id === variant.id;
+                const variantQty = getItemQuantity(variant.id);
                 const formattedWeight = `${variant.weight}${String(variant.weight).toLowerCase().includes(variant.unit.toLowerCase()) ? '' : ` ${variant.unit}`}`;
                 return (
                   <button
                     key={variant.id}
                     type="button"
-                    onClick={() => setSelectedVariant(variant)}
-                    className={isSelected 
-                      ? "border-2 border-[#F98866] bg-orange-50 text-[#c24b27] font-bold rounded-lg px-2 py-0.5 text-xs shadow-2xs" 
-                      : "border border-stone-200 bg-stone-50 hover:border-orange-300 text-stone-600 font-medium rounded-lg px-2 py-0.5 text-xs"
-                    }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setSelectedVariant(variant);
+                    }}
+                    className={`rounded-md px-1.5 py-0.5 text-[11px] inline-flex items-center gap-1 transition-colors ${
+                      isSelected
+                        ? 'border border-[#0C831F] bg-[#ECFDF5] text-[#0C831F] font-bold'
+                        : variantQty > 0
+                        ? 'border border-[#0C831F]/40 bg-[#F0FDF4] text-[#0C831F] font-semibold'
+                        : 'border border-[#E2E8F0] bg-[#F1F5F9] hover:border-[#0C831F]/40 text-[#475569] font-semibold'
+                    }`}
                   >
-                    {formattedWeight}
+                    <span>{formattedWeight}</span>
+                    {!isSelected && variantQty > 0 && (
+                      <span className="bg-[#0C831F] text-white text-[9px] font-extrabold px-1 rounded-full leading-tight">
+                        {variantQty}
+                      </span>
+                    )}
                   </button>
                 );
               })
             ) : (
-              <div className="border-2 border-[#F98866] bg-orange-50 text-[#c24b27] font-bold rounded-lg px-2 py-0.5 text-xs shadow-2xs">
+              <div className="border border-[#E2E8F0] bg-[#F1F5F9] text-[#475569] font-semibold rounded-md px-1.5 py-0.5 text-[11px]">
                 {`${selectedVariant.weight}${String(selectedVariant.weight).toLowerCase().includes(selectedVariant.unit.toLowerCase()) ? '' : ` ${selectedVariant.unit}`}`}
               </div>
             )}
           </div>
+
+          {/* Product Name */}
+          <h4 className="text-xs sm:text-sm font-bold text-[#0F172A] leading-snug line-clamp-2" title={group.name}>
+            {group.name}
+          </h4>
+
+          {/* Brand */}
+          <div className="text-[10px] sm:text-[11px] font-semibold tracking-wide text-[#64748B] uppercase line-clamp-1">
+            {group.brand || 'Local Store'}
+          </div>
         </div>
 
-        {/* Price & Add Button Row */}
-        <div className="mt-2 sm:mt-3 pt-2 sm:pt-2.5 border-t border-orange-50/80 flex items-end justify-between gap-1.5 sm:gap-2">
+        {/* Price & Emerald Add Button Row */}
+        <div className="mt-2 sm:mt-3 pt-2 border-t border-[#F1F5F9] flex items-end justify-between gap-1.5 sm:gap-2">
           <div>
             <div className="flex items-baseline gap-1.5">
-              <span className="text-base sm:text-lg font-black text-slate-900 leading-none">
+              <span className="text-sm sm:text-base font-extrabold text-[#0F172A] leading-none">
                 {formatPrice(selectedVariant.sellingPrice)}
               </span>
               {selectedVariant.mrp > selectedVariant.sellingPrice && (
-                <span className="text-[11px] text-slate-400 line-through">
+                <span className="text-[11px] text-[#64748B] line-through">
                   {formatPrice(selectedVariant.mrp)}
                 </span>
               )}
             </div>
             {!isOutOfStock && (
-              <div className="text-[10px] text-emerald-700 font-bold mt-1">
+              <div className={`text-[10px] font-bold mt-1 ${isLowStock ? 'text-[#EA580C]' : 'text-[#0C831F]'}`}>
                 {isLowStock ? 'Few Left' : (isVariantOutOfStock ? '' : 'In Stock')}
               </div>
             )}
           </div>
 
-          {/* Add to Cart CTA / Quantity Selector */}
-          <div className="shrink-0">
+          {/* Emerald Add to Cart CTA / Quantity Stepper */}
+          <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
             {isOutOfStock || isVariantOutOfStock ? (
               <button
+                type="button"
                 disabled
-                className="h-8 sm:h-10 min-w-[64px] sm:min-w-[76px] px-2.5 sm:px-3 rounded-full bg-gray-100 text-gray-400 font-bold text-[11px] sm:text-xs cursor-not-allowed"
+                className="h-8 sm:h-9 min-w-[64px] sm:min-w-[74px] px-2.5 sm:px-3 rounded-lg bg-[#F1F5F9] text-slate-400 font-bold text-[11px] sm:text-xs cursor-not-allowed border border-[#E2E8F0]"
               >
                 Sold Out
               </button>
-            ) : !hasMultipleVariants && totalQuantityInCart > 0 ? (
-              <div className="h-8 sm:h-10 flex items-center bg-[#F98866] text-white rounded-full shadow-sm px-0.5 sm:px-1 font-bold text-[11px] sm:text-xs">
+            ) : selectedQuantity > 0 ? (
+              <div className="h-8 sm:h-9 flex items-center bg-[#0C831F] text-white rounded-lg shadow-xs px-1 font-bold text-xs">
                 <button
-                  onClick={() => decrementItem(selectedVariant.id)}
-                  className="w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-full hover:bg-black/10 active:scale-90 text-xs sm:text-sm font-black"
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    decrementItem(selectedVariant.id);
+                  }}
+                  className="w-7 h-7 flex items-center justify-center rounded-md hover:bg-black/15 active:scale-90 text-sm font-black"
                   aria-label="Decrease quantity"
                 >
-                  -
+                  −
                 </button>
-                <span className="px-1 sm:px-2 font-black text-xs sm:text-sm min-w-[16px] sm:min-w-[20px] text-center">
-                  {totalQuantityInCart}
+                <span className="px-1.5 font-extrabold text-xs sm:text-sm min-w-[18px] text-center">
+                  {selectedQuantity}
                 </span>
                 <button
-                  onClick={() => incrementItem(selectedVariant.id)}
-                  className="w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-full hover:bg-black/10 active:scale-90 text-xs sm:text-sm font-black"
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    incrementItem(selectedVariant.id);
+                  }}
+                  className="w-7 h-7 flex items-center justify-center rounded-md hover:bg-black/15 active:scale-90 text-sm font-black"
                   aria-label="Increase quantity"
                 >
                   +
@@ -179,11 +203,14 @@ export default function ProductCard({ product: group }: ProductCardProps) {
               </div>
             ) : (
               <button
-                onClick={handleAddClick}
-                className={`h-8 sm:h-10 min-w-[64px] sm:min-w-[76px] px-2.5 sm:px-3 rounded-full ${totalQuantityInCart > 0 ? 'bg-[#FFF2D7] text-[#c24b27]' : 'bg-[#FFF2D7] text-[#c24b27]'} hover:bg-[#F98866] hover:text-white font-extrabold text-[11px] sm:text-xs border border-orange-200 transition-colors flex items-center justify-center gap-0.5 sm:gap-1 active:scale-95`}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleAddClick();
+                }}
+                className="h-8 sm:h-9 min-w-[64px] sm:min-w-[74px] px-3 rounded-lg font-extrabold text-xs transition-all flex items-center justify-center leading-none active:scale-95 border bg-white text-[#0C831F] border-[#0C831F] hover:bg-[#ECFDF5]"
               >
-                <span className="text-xs sm:text-sm font-black">+</span>
-                <span>ADD</span>
+                ADD
               </button>
             )}
           </div>
@@ -191,10 +218,11 @@ export default function ProductCard({ product: group }: ProductCardProps) {
       </div>
 
       {showVariantModal && (
-        <VariantSelectorDialog 
-          group={group} 
+        <VariantSelectorDialog
+          group={group}
           initialVariantId={selectedVariant.id}
-          onClose={() => setShowVariantModal(false)} 
+          onClose={() => setShowVariantModal(false)}
+          onViewCart={onViewCart}
         />
       )}
     </>

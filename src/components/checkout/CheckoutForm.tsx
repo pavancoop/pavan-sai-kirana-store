@@ -72,115 +72,143 @@ export default function CheckoutForm({ onPlaceOrder, onBack }: CheckoutFormProps
     if (errors[field as keyof FormErrors]) setErrors(prev => ({ ...prev, [field]: undefined }));
   };
 
+  const totalMrpSavings = state.items.reduce((sum, item) => {
+    const unitSave = Math.max(0, (item.product.mrp || 0) - item.product.sellingPrice);
+    return sum + unitSave * item.quantity;
+  }, 0);
+
   return (
-    <div className="max-w-lg mx-auto">
-      <button onClick={onBack} className="flex items-center gap-2 text-sm text-slate-600 hover:text-slate-900 mb-4 transition-colors">
+    <div className="max-w-lg mx-auto space-y-4">
+      <button onClick={onBack} className="flex items-center gap-2 text-sm font-semibold text-[#475569] hover:text-[#0F172A] transition-colors">
         <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
+          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M15 19l-7-7 7-7" />
         </svg>
         Back to Shopping
       </button>
 
-      <div className="bg-white rounded-2xl sm:rounded-3xl shadow-xl border border-orange-100 overflow-hidden">
+      {/* Free Delivery Status Pill */}
+      {isMinimumMet && (
+        <div className="bg-[#F0FDF4] border border-[#BBF7D0] rounded-xl px-4 py-2.5 flex items-center justify-between text-xs">
+          <span className="font-bold text-[#0C831F] flex items-center gap-1.5">
+            <span>✓</span>
+            <span>Free Local Delivery Unlocked</span>
+          </span>
+          <span className="bg-[#DCFCE7] text-[#0C831F] font-extrabold px-2 py-0.5 rounded-full text-[10px]">
+            Min {formatPrice(storeConfig.minimumOrderValue)}
+          </span>
+        </div>
+      )}
+
+      <div className="bg-white rounded-2xl shadow-sm border border-[#E2E8F0] overflow-hidden">
         {/* Header */}
-        <div className="p-4 sm:p-5 border-b border-orange-100 flex items-center gap-2.5 bg-[#FFF2D7]/60">
-          <div className="w-8 h-8 rounded-full bg-[#F98866] text-white flex items-center justify-center font-bold text-sm">📍</div>
+        <div className="p-4 sm:p-5 border-b border-[#E2E8F0] flex items-center gap-3 bg-white">
+          <div className="w-9 h-9 rounded-xl bg-[#ECFDF5] text-[#0C831F] border border-[#BBF7D0] flex items-center justify-center font-bold text-sm">📍</div>
           <div>
-            <h3 className="text-base sm:text-lg font-extrabold text-slate-900">Delivery & Contact Details</h3>
-            <p className="text-[11px] text-slate-500">Pavan Sai Kirana • Local 30 Min Delivery</p>
+            <h3 className="text-base sm:text-lg font-extrabold text-[#0F172A]">Delivery &amp; Contact Details</h3>
+            <p className="text-[11px] font-semibold text-[#0C831F]">⚡ Delivery in 30 mins • Pavan Sai Kirana</p>
           </div>
         </div>
 
         <form onSubmit={handleSubmit} className="p-4 sm:p-6 space-y-4">
-          {/* Summary Alert */}
-          <div className="bg-orange-50/70 border border-orange-200 rounded-xl p-3 flex justify-between items-center text-xs">
-            <div>
-              <span className="text-slate-600">Order Amount:</span>
-              <span className="font-extrabold text-slate-900 text-sm ml-1">{formatPrice(state.grandTotal)}</span>
-              <span className="text-slate-500 ml-1">({state.totalItems} items)</span>
-            </div>
-            {isMinimumMet && (
-              <span className="text-emerald-700 font-bold bg-emerald-100 px-2 py-0.5 rounded text-[10px]">Min. Met</span>
-            )}
-          </div>
-
           {/* Name */}
           <div className="space-y-1">
-            <label className="block text-xs font-bold text-slate-700">Customer Name <span className="text-red-500">*</span></label>
+            <label className="block text-xs font-bold text-[#0F172A]">Customer Name <span className="text-red-500">*</span></label>
             <input
               type="text"
               value={formData.customerName}
               onChange={(e) => handleChange('customerName', e.target.value)}
               placeholder="e.g. Ramesh Kumar"
-              className={`w-full px-3.5 py-2.5 text-sm border rounded-xl focus:outline-none focus:ring-2 focus:ring-[#F98866] focus:border-transparent ${errors.customerName ? 'border-red-300 bg-red-50' : 'border-stone-300'}`}
+              className={`w-full px-3.5 py-2.5 text-sm border rounded-xl bg-[#F8FAFC] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0C831F] focus:border-transparent ${errors.customerName ? 'border-red-300 bg-red-50' : 'border-[#E2E8F0]'}`}
             />
             {errors.customerName && <p className="text-xs text-red-500">{errors.customerName}</p>}
           </div>
 
-          {/* Mobile */}
-          <div className="space-y-1">
-            <label className="block text-xs font-bold text-slate-700">Mobile Number (For WhatsApp Updates) <span className="text-red-500">*</span></label>
-            <div className="relative">
-              <div className="absolute left-3 top-2.5 text-xs font-bold text-slate-500">+91</div>
-              <input
-                type="tel"
-                value={formData.mobileNumber}
-                onChange={(e) => handleChange('mobileNumber', e.target.value.replace(/\D/g, '').slice(0, 10))}
-                placeholder="10-digit mobile number"
-                maxLength={10}
-                className={`w-full pl-12 pr-3.5 py-2.5 text-sm border rounded-xl focus:outline-none focus:ring-2 focus:ring-[#F98866] focus:border-transparent font-medium ${errors.mobileNumber ? 'border-red-300 bg-red-50' : 'border-stone-300'}`}
-              />
+          {/* Mobile & PIN grid */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div className="space-y-1">
+              <label className="block text-xs font-bold text-[#0F172A]">Mobile Number <span className="text-red-500">*</span></label>
+              <div className="relative">
+                <div className="absolute left-3 top-2.5 text-xs font-bold text-[#64748B]">+91</div>
+                <input
+                  type="tel"
+                  value={formData.mobileNumber}
+                  onChange={(e) => handleChange('mobileNumber', e.target.value.replace(/\D/g, '').slice(0, 10))}
+                  placeholder="10-digit number"
+                  maxLength={10}
+                  className={`w-full pl-11 pr-3.5 py-2.5 text-sm border rounded-xl bg-[#F8FAFC] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0C831F] focus:border-transparent font-medium ${errors.mobileNumber ? 'border-red-300 bg-red-50' : 'border-[#E2E8F0]'}`}
+                />
+              </div>
+              {errors.mobileNumber && <p className="text-xs text-red-500">{errors.mobileNumber}</p>}
             </div>
-            <p className="text-[10px] text-slate-400">Order details and UPI payment request will be sent to this WhatsApp number.</p>
-            {errors.mobileNumber && <p className="text-xs text-red-500">{errors.mobileNumber}</p>}
+
+            <div className="space-y-1">
+              <label className="block text-xs font-bold text-[#0F172A]">PIN Code <span className="text-red-500">*</span></label>
+              <input
+                type="text"
+                value={formData.pinCode}
+                onChange={(e) => handleChange('pinCode', e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="e.g. 500081"
+                maxLength={6}
+                className={`w-full px-3.5 py-2.5 text-sm border rounded-xl bg-[#F8FAFC] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0C831F] focus:border-transparent ${errors.pinCode ? 'border-red-300 bg-red-50' : 'border-[#E2E8F0]'}`}
+              />
+              {errors.pinCode && <p className="text-xs text-red-500">{errors.pinCode}</p>}
+            </div>
           </div>
 
           {/* Address */}
           <div className="space-y-1">
-            <label className="block text-xs font-bold text-slate-700">Delivery Address <span className="text-red-500">*</span></label>
+            <label className="block text-xs font-bold text-[#0F172A]">Delivery Address <span className="text-red-500">*</span></label>
             <textarea
               value={formData.address}
               onChange={(e) => handleChange('address', e.target.value)}
               placeholder="Flat/House No., Street Name, Landmark (near temple, bakery, etc.)"
               rows={2}
-              className={`w-full px-3.5 py-2 text-sm border rounded-xl focus:outline-none focus:ring-2 focus:ring-[#F98866] focus:border-transparent resize-none ${errors.address ? 'border-red-300 bg-red-50' : 'border-stone-300'}`}
+              className={`w-full px-3.5 py-2 text-sm border rounded-xl bg-[#F8FAFC] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0C831F] focus:border-transparent resize-none ${errors.address ? 'border-red-300 bg-red-50' : 'border-[#E2E8F0]'}`}
             />
             {errors.address && <p className="text-xs text-red-500">{errors.address}</p>}
           </div>
 
-          {/* PIN Code */}
-          <div className="space-y-1">
-            <label className="block text-xs font-bold text-slate-700">PIN Code <span className="text-red-500">*</span></label>
-            <input
-              type="text"
-              value={formData.pinCode}
-              onChange={(e) => handleChange('pinCode', e.target.value.replace(/\D/g, '').slice(0, 6))}
-              placeholder="6-digit postal PIN code"
-              maxLength={6}
-              className={`w-full px-3.5 py-2.5 text-sm border rounded-xl focus:outline-none focus:ring-2 focus:ring-[#F98866] focus:border-transparent ${errors.pinCode ? 'border-red-300 bg-red-50' : 'border-stone-300'}`}
-            />
-            {errors.pinCode && <p className="text-xs text-red-500">{errors.pinCode}</p>}
-          </div>
-
           {/* Delivery Instructions */}
           <div className="space-y-1">
-            <label className="block text-xs font-bold text-slate-700">Delivery Instructions <span className="text-slate-400 font-normal">(Optional)</span></label>
+            <label className="block text-xs font-bold text-[#0F172A]">Delivery Note <span className="text-[#64748B] font-normal">(Optional)</span></label>
             <input
               type="text"
               value={formData.deliveryInstructions}
               onChange={(e) => handleChange('deliveryInstructions', e.target.value)}
-              placeholder="e.g. Ring doorbell twice, leave with security, call before arrival"
-              className="w-full px-3.5 py-2 text-sm border border-stone-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#F98866] focus:border-transparent"
+              placeholder="e.g. Ring the bell, leave at gate"
+              className="w-full px-3.5 py-2 text-sm border border-[#E2E8F0] rounded-xl bg-[#F8FAFC] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0C831F] focus:border-transparent"
             />
           </div>
 
-          {/* Payment Info */}
-          <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs text-emerald-900 space-y-1">
-            <div className="font-bold flex items-center gap-1">
-              <span>💳 Payment via UPI (GPay/PhonePe/Paytm)</span>
+          {/* Bill Summary + MRP Savings */}
+          <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl p-3.5 space-y-2 text-xs">
+            <div className="flex justify-between text-[#475569]">
+              <span>Item Total ({state.totalItems} item{state.totalItems !== 1 ? 's' : ''})</span>
+              <span className="font-bold text-[#0F172A]">{formatPrice(state.subtotal)}</span>
             </div>
-            <p className="text-[11px] text-emerald-800">
-              You will receive a confirmed payment QR code/UPI link once the store checks and packs your items. No advance payment deducted right now.
+            <div className="flex justify-between text-[#475569]">
+              <span>Delivery Fee</span>
+              <span className="font-extrabold text-[#0C831F]">FREE</span>
+            </div>
+            {totalMrpSavings > 0 && (
+              <div className="flex justify-between text-[#C2410C] font-bold">
+                <span>MRP Savings</span>
+                <span>−{formatPrice(totalMrpSavings)}</span>
+              </div>
+            )}
+            <div className="border-t border-dashed border-[#CBD5E1] pt-2 flex justify-between text-sm">
+              <span className="font-extrabold text-[#0F172A]">Grand Total</span>
+              <span className="font-extrabold text-[#0F172A] text-base">{formatPrice(state.grandTotal)}</span>
+            </div>
+          </div>
+
+          {/* Payment Info */}
+          <div className="bg-[#F0FDF4] border border-[#BBF7D0] rounded-xl p-3 text-xs text-[#065F46] space-y-1">
+            <div className="font-extrabold flex items-center gap-1.5">
+              <span>💳 Pay via UPI QR on Delivery / Now</span>
+            </div>
+            <p className="text-[11px] text-[#047857]">
+              GPay, PhonePe, Paytm accepted once the store checks and packs your items. No advance deducted right now.
             </p>
           </div>
 
@@ -199,13 +227,13 @@ export default function CheckoutForm({ onPlaceOrder, onBack }: CheckoutFormProps
           <button
             type="submit"
             disabled={isSubmitting || !isMinimumMet || state.items.length === 0}
-            className={`w-full py-3.5 rounded-full font-extrabold text-sm flex items-center justify-center gap-2 transition-all shadow-md ${
+            className={`w-full py-3.5 rounded-xl font-extrabold text-sm flex items-center justify-center gap-2 transition-all shadow-sm ${
               isSubmitting || !isMinimumMet
-                ? 'bg-stone-300 text-stone-500 cursor-not-allowed'
-                : 'bg-[#F98866] hover:bg-[#e56b46] text-white active:scale-95'
+                ? 'bg-[#E2E8F0] text-slate-400 cursor-not-allowed'
+                : 'bg-[#0C831F] hover:bg-[#076316] text-white active:scale-[0.99]'
             }`}
           >
-            <span>{isSubmitting ? 'Placing Order...' : 'Place Order (Proceed to WhatsApp Confirmation)'}</span>
+            <span>{isSubmitting ? 'Placing Order...' : `Order via WhatsApp • ${formatPrice(state.grandTotal)}`}</span>
             <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7" />
             </svg>

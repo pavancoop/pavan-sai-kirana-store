@@ -2,18 +2,22 @@
 @import "tailwindcss";
 
 :root {
-  --color-primary: #F98866;
-  --color-primary-dark: #e56b46;
-  --color-primary-deep: #c24b27;
-  --color-secondary: #FFF2D7;
-  --color-bg: #FFFDF9;
+  --color-primary: #0C831F;
+  --color-primary-dark: #076316;
+  --color-primary-soft: #ECFDF5;
+  --color-accent: #F97316;
+  --color-accent-dark: #EA580C;
+  --color-accent-soft: #FFF7ED;
+  --color-bg: #F7F8FA;
   --color-card: #FFFFFF;
-  --color-text: #211B14;
-  --color-text-light: #56423d;
-  --color-green: #15803d;
-  --color-green-light: #dcfce7;
-  --background: #FFFDF9;
-  --foreground: #211B14;
+  --color-surface-muted: #F1F5F9;
+  --color-border: #E2E8F0;
+  --color-text: #0F172A;
+  --color-text-light: #475569;
+  --color-green: #0C831F;
+  --color-green-light: #DCFCE7;
+  --background: #F7F8FA;
+  --foreground: #0F172A;
 }
 
 @theme inline {
@@ -24,8 +28,8 @@
 
 body {
   font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
-  background-color: #FFFDF9;
-  color: #211B14;
+  background-color: #F7F8FA;
+  color: #0F172A;
   -webkit-tap-highlight-color: transparent;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -52,19 +56,19 @@ body.drawer-open {
 
 /* Custom selection color */
 ::selection {
-  background-color: #F98866;
+  background-color: #0C831F;
   color: white;
 }
 
-/* Warm shadow utilities */
+/* Crisp quick-commerce elevation shadows */
 .shadow-warm-sm {
-  box-shadow: 0 2px 8px rgba(181, 102, 60, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
 }
 
 .shadow-warm-md {
-  box-shadow: 0 4px 12px rgba(249, 136, 102, 0.12), 0 2px 4px rgba(0, 0, 0, 0.04);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.04);
 }
 
 .shadow-warm-lg {
-  box-shadow: 0 8px 24px rgba(249, 136, 102, 0.16), 0 4px 8px rgba(0, 0, 0, 0.04);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.12), 0 4px 10px rgba(15, 23, 42, 0.05);
 }

@@ -120,3 +120,51 @@ export interface FormErrors {
   address?: string;
   pinCode?: string;
 }
+
+// Inventory & Batch Cost Tracking types (Admin-only collections)
+export type StockEntryType = 'RESTOCK' | 'OPENING_STOCK' | 'SHELF_COUNT' | 'OFFLINE_SALE' | 'DAMAGE';
+export type StockTrackingMode = 'PACKAGED_VARIANT' | 'LOOSE_BULK';
+
+export interface StockBatch {
+  id: string;
+  targetKey: string;              // "variant:<productId>" or "loose:<groupId>"
+  trackingMode: StockTrackingMode;
+  productId?: string;             // Set for PACKAGED_VARIANT
+  groupId: string;                // Group ID from groupProductsByName
+  productName: string;
+  variantLabel: string;           // e.g. "1 L" or "Bulk (kg)"
+  unit: string;                   // "pack", "kg", "L"
+  entryType: StockEntryType;
+  quantityAdded: number;          // +ve for restock/opening, 0 for shelf count, -ve for offline sale/damage
+  costPrice: number | null;       // Private wholesale cost per unit/kg
+  totalCost: number;              // quantityAdded * costPrice (0 for non-purchase entries)
+  previousCostPrice: number | null;
+  costChangeAmount: number | null;
+  costChangePercent: number | null;
+  expectedBefore: number;
+  actualRemainingBefore: number;
+  impliedOfflineSold: number;
+  stockAfter: number;
+  unloggedOnlineOrdersBefore?: number;
+  supplierName?: string;
+  notes?: string;
+  createdBy?: string;
+  createdAt: string;              // ISO string (Firestore Timestamp converted)
+}
+
+export interface ProductCostSummary {
+  targetKey: string;
+  trackingMode: StockTrackingMode;
+  productId?: string;
+  groupId: string;
+  productName: string;
+  variantLabel: string;
+  unit: string;
+  latestCostPrice: number | null;
+  previousCostPrice: number | null;
+  costChangeAmount: number | null;
+  costChangePercent: number | null;
+  lastRestockedAt: string;
+  lastBatchId: string;
+  updatedAt: string;
+}

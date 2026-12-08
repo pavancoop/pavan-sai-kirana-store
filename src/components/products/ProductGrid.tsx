@@ -4,9 +4,10 @@ import ProductCard from './ProductCard';
 interface ProductGridProps {
   products: ProductGroup[];
   title?: string;
+  onViewCart?: () => void;
 }
 
-export default function ProductGrid({ products, title }: ProductGridProps) {
+export default function ProductGrid({ products, title, onViewCart }: ProductGridProps) {
   if (products.length === 0) {
     return (
       <div className="py-10 text-center bg-white rounded-2xl border border-stone-200 p-6 space-y-3">
@@ -26,7 +27,7 @@ export default function ProductGrid({ products, title }: ProductGridProps) {
       )}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-3 md:gap-4">
         {products.map(product => (
-          <ProductCard key={product.id} product={product} />
+          <ProductCard key={product.id} product={product} onViewCart={onViewCart} />
         ))}
       </div>
     </div>

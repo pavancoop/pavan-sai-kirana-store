@@ -1,4 +1,5 @@
 export const storeConfig = {
+  siteUrl: (process.env.NEXT_PUBLIC_SITE_URL || 'https://pavansaikgs.vercel.app').replace(/\/+$/, ''),
   name: process.env.NEXT_PUBLIC_STORE_NAME || 'Pavan Sai Kirana General Store',
   shortName: 'Pavan Sai',
   description: 'Fast local delivery for your everyday grocery needs.',

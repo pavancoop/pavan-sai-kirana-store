@@ -168,3 +168,33 @@ export interface ProductCostSummary {
   lastBatchId: string;
   updatedAt: string;
 }
+
+export type RestockOrderStatus = 'PENDING' | 'PARTIAL' | 'COMPLETED' | 'CANCELLED';
+export type RestockOrderMode = 'SINGLE' | 'BOX';
+export type StoreDepartment = 'KIRANAM' | 'GENERAL' | 'POOJA';
+
+export interface RestockOrderItem {
+  id: string;
+  targetKey: string;
+  trackingMode: StockTrackingMode;
+  productId?: string;
+  groupId: string;
+  productName: string;
+  variantLabel: string;
+  unit: string;
+  department?: StoreDepartment;
+  mrp?: number | null;
+  sellingPrice?: number | null;
+  orderMode: RestockOrderMode;
+  boxSize: number;                // 1 for SINGLE, >= 2 for BOX / SHEET
+  orderedUnits: number;           // e.g. 2 boxes or 5 kg
+  orderedBaseQty: number;         // e.g. 24 packs or 5 kg
+  receivedBaseQty: number;        // total received so far in base units
+  totalPaidAmount: number;        // cumulative spend logged via Receive Stock
+  status: RestockOrderStatus;
+  supplierName?: string;
+  notes?: string;
+  createdBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}

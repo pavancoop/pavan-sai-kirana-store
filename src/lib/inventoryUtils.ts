@@ -4,9 +4,13 @@ import {
   Product,
   ProductCostSummary,
   ProductGroup,
+  RestockOrderItem,
+  RestockOrderMode,
+  RestockOrderStatus,
   StockBatch,
   StockEntryType,
   StockTrackingMode,
+  StoreDepartment,
 } from '@/types';
 
 export function roundMoney(value: number): number {
@@ -96,6 +100,8 @@ export interface InventoryTargetInfo {
   productName: string;
   variantLabel: string;
   unit: string;
+  category?: string;
+  mrpPerUnit?: number | null;
   sellingPricePerUnit: number | null;
 }
 
@@ -116,6 +122,24 @@ export function getBulkSellingPricePerUnit(
   return roundMoney(ref.sellingPrice / refBulkQty);
 }
 
+export function getBulkMrpPerUnit(
+  variants: Product[],
+  bulkUnit: 'kg' | 'L'
+): number | null {
+  if (!variants.length) return null;
+
+  const exactUnitVariant = variants.find((v) => {
+    const bulkQty = convertQtyToBulkUnit(v.weight, v.unit, 1, bulkUnit);
+    return Math.abs(bulkQty - 1) < 0.001;
+  });
+
+  const ref = exactUnitVariant || variants[variants.length - 1];
+  const refBulkQty = convertQtyToBulkUnit(ref.weight, ref.unit, 1, bulkUnit);
+  if (refBulkQty <= 0) return null;
+  const rawMrp = Number.isFinite(ref.mrp) && ref.mrp > 0 ? ref.mrp : ref.sellingPrice;
+  return roundMoney(rawMrp / refBulkQty);
+}
+
 export function getTargetInfoForVariant(
   product: Product,
   groupVariants?: Product[]
@@ -132,6 +156,8 @@ export function getTargetInfoForVariant(
       productName: product.name.trim(),
       variantLabel: `Bulk (${bulkUnit})`,
       unit: bulkUnit,
+      category: product.category,
+      mrpPerUnit: getBulkMrpPerUnit(variants, bulkUnit),
       sellingPricePerUnit: getBulkSellingPricePerUnit(variants, bulkUnit),
     };
   }
@@ -144,6 +170,13 @@ export function getTargetInfoForVariant(
     productName: product.name.trim(),
     variantLabel: formatVariantWeight(product),
     unit: 'pack',
+    category: product.category,
+    mrpPerUnit:
+      Number.isFinite(product.mrp) && product.mrp > 0
+        ? product.mrp
+        : Number.isFinite(product.sellingPrice)
+        ? product.sellingPrice
+        : null,
     sellingPricePerUnit: Number.isFinite(product.sellingPrice) ? product.sellingPrice : null,
   };
 }
@@ -167,6 +200,8 @@ export function getInventoryTargetsFromGroups(groups: ProductGroup[]): Inventory
           productName: group.name,
           variantLabel: `Bulk (${bulkUnit})`,
           unit: bulkUnit,
+          category: group.category || group.variants[0]?.category,
+          mrpPerUnit: getBulkMrpPerUnit(group.variants, bulkUnit),
           sellingPricePerUnit: getBulkSellingPricePerUnit(group.variants, bulkUnit),
         });
       }
@@ -819,4 +854,445 @@ export function resolveRestockBoxCalculation(params: {
     return { effectiveQuantity, effectiveUnitCost: null };
   }
   return { effectiveQuantity, effectiveUnitCost: roundMoney(params.costInput / effectiveQuantity) };
+}
+
+const BOX_SIZE_STORAGE_PREFIX = 'psk_restock_box_size_v1:';
+export const BOX_SIZE_PRESETS = [3, 6, 10, 12, 24] as const;
+
+interface LocalBoxPrefRecord {
+  hasEntry: boolean;
+  value: number | null;
+  updatedAtMs: number;
+}
+
+function loadLocalBoxPreferenceRecord(targetKey?: string | null): LocalBoxPrefRecord {
+  if (!targetKey || typeof window === 'undefined') {
+    return { hasEntry: false, value: null, updatedAtMs: 0 };
+  }
+  try {
+    const raw = window.localStorage.getItem(`${BOX_SIZE_STORAGE_PREFIX}${targetKey}`);
+    if (!raw) return { hasEntry: false, value: null, updatedAtMs: 0 };
+    if (raw.startsWith('{')) {
+      const parsed = JSON.parse(raw) as { value?: unknown; updatedAtMs?: unknown };
+      const valNum = typeof parsed.value === 'number' && Number.isFinite(parsed.value) && parsed.value > 1
+        ? Math.floor(parsed.value)
+        : null;
+      const ts = typeof parsed.updatedAtMs === 'number' && Number.isFinite(parsed.updatedAtMs)
+        ? parsed.updatedAtMs
+        : 0;
+      return { hasEntry: true, value: valNum, updatedAtMs: ts };
+    }
+    const legacy = parseInt(raw, 10);
+    return {
+      hasEntry: true,
+      value: Number.isFinite(legacy) && legacy > 1 ? legacy : null,
+      updatedAtMs: 0,
+    };
+  } catch {
+    return { hasEntry: false, value: null, updatedAtMs: 0 };
+  }
+}
+
+export function loadSavedBoxSize(targetKey?: string | null): number | null {
+  return loadLocalBoxPreferenceRecord(targetKey).value;
+}
+
+export function saveBoxSizePreference(targetKey: string, boxSize: number | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const key = `${BOX_SIZE_STORAGE_PREFIX}${targetKey}`;
+    const cleanVal = boxSize && Number.isFinite(boxSize) && boxSize > 1 ? Math.floor(boxSize) : null;
+    window.localStorage.setItem(
+      key,
+      JSON.stringify({ value: cleanVal, updatedAtMs: Date.now() })
+    );
+  } catch {
+    // ignore storage quota/privacy failures
+  }
+}
+
+/**
+ * Computes remaining quantity, new received total, and status after receiving a full or partial delivery.
+ */
+export function applyRestockOrderReceipt(params: {
+  orderedBaseQty: number;
+  receivedBaseQtyBefore: number;
+  newlyReceivedBaseQty: number;
+  forceComplete?: boolean;
+}): {
+  receivedBaseQtyAfter: number;
+  remainingBaseQty: number;
+  status: RestockOrderStatus;
+} {
+  const ordered = Math.max(0, roundQty(params.orderedBaseQty));
+  const before = Math.max(0, roundQty(params.receivedBaseQtyBefore));
+  const added = Math.max(0, roundQty(params.newlyReceivedBaseQty));
+  const receivedBaseQtyAfter = roundQty(before + added);
+  const remainingBaseQty = Math.max(0, roundQty(ordered - receivedBaseQtyAfter));
+
+  let status: RestockOrderStatus;
+  if (params.forceComplete || remainingBaseQty <= 0.001) {
+    status = 'COMPLETED';
+  } else if (receivedBaseQtyAfter > 0) {
+    status = 'PARTIAL';
+  } else {
+    status = 'PENDING';
+  }
+
+  return {
+    receivedBaseQtyAfter,
+    remainingBaseQty,
+    status,
+  };
+}
+
+export function getRestockOrderRemainingUnits(
+  item: Pick<RestockOrderItem, 'orderedBaseQty' | 'receivedBaseQty' | 'orderMode' | 'boxSize'>
+): { remainingBaseQty: number; remainingUnits: number } {
+  const remainingBaseQty = Math.max(0, roundQty(item.orderedBaseQty - item.receivedBaseQty));
+  const mult = item.orderMode === 'BOX' && item.boxSize > 1 ? item.boxSize : 1;
+  const remainingUnits = roundQty(remainingBaseQty / mult);
+  return { remainingBaseQty, remainingUnits };
+}
+
+const DEPT_STORAGE_PREFIX = 'psk_order_dept_v1:';
+const KIRANAM_CATEGORIES = new Set([
+  'rice-grains',
+  'dal-pulses',
+  'oils',
+  'fresh-produce',
+  'spices-masalas',
+  'breakfast-items',
+  'tea-coffee',
+]);
+const NON_KIRANAM_STRICT_CATEGORIES = new Set([
+  'personal-care',
+  'cleaning-products',
+  'baby-products',
+  'household',
+]);
+const POOJA_KEYWORD_REGEX =
+  /\b(pooja|puja|agarbatti|camphor|karpooram|dhoop|kumkum|deepam|wick|samagri|sandalwood|chandan)\b/i;
+const KIRANAM_KEYWORD_REGEX =
+  /\b(atta|rava|sooji|suji|maida|besan|poha|atukulu|semiya|vermicelli|sugar|jaggery|bellam|salt|dal|pappu|rice|biyyam|oil|ghee|groundnut|groundnuts|palli|masala|mirchi|jeera|dhania|turmeric|pepper|tamarind|chintapandu)\b/i;
+
+export interface CrossDeviceTargetPref {
+  department?: StoreDepartment;
+  departmentUpdatedAtMs?: number;
+  orderMode?: RestockOrderMode;
+  boxSize?: number;
+  packUpdatedAtMs?: number;
+}
+
+function parseIsoMs(iso?: string): number {
+  if (!iso) return 0;
+  const ms = new Date(iso).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+const BATCH_BOX_NOTE_REGEX = /\bbox(?:es)?\s*×\s*(\d+)\b/i;
+
+/**
+ * Derives per-product department and Box/Single preferences from Firestore restock orders and batches
+ * so settings sync automatically across devices without extra collections.
+ */
+export function buildCrossDeviceTargetPrefs(
+  restockOrderItems: RestockOrderItem[],
+  batches: StockBatch[] = []
+): Map<string, CrossDeviceTargetPref> {
+  const map = new Map<string, CrossDeviceTargetPref>();
+
+  const sortedOrders = [...restockOrderItems].sort(
+    (a, b) =>
+      Math.max(parseIsoMs(b.updatedAt), parseIsoMs(b.createdAt)) -
+      Math.max(parseIsoMs(a.updatedAt), parseIsoMs(a.createdAt))
+  );
+
+  for (const item of sortedOrders) {
+    const ts = Math.max(parseIsoMs(item.updatedAt), parseIsoMs(item.createdAt));
+    const existing = map.get(item.targetKey) ?? {};
+
+    if (
+      !existing.department &&
+      (item.department === 'KIRANAM' ||
+        item.department === 'GENERAL' ||
+        item.department === 'POOJA')
+    ) {
+      existing.department = item.department;
+      existing.departmentUpdatedAtMs = ts;
+    }
+
+    if (existing.orderMode === undefined) {
+      const isBox = item.orderMode === 'BOX' && item.boxSize > 1;
+      existing.orderMode = isBox ? 'BOX' : 'SINGLE';
+      existing.boxSize = isBox ? Math.round(item.boxSize) : 1;
+      existing.packUpdatedAtMs = ts;
+    }
+
+    map.set(item.targetKey, existing);
+  }
+
+  const sortedBatches = [...batches].sort(
+    (a, b) => parseIsoMs(b.createdAt) - parseIsoMs(a.createdAt)
+  );
+
+  for (const batch of sortedBatches) {
+    const match = batch.notes ? BATCH_BOX_NOTE_REGEX.exec(batch.notes) : null;
+    if (!match) continue;
+    const parsedSize = parseInt(match[1], 10);
+    if (!Number.isFinite(parsedSize) || parsedSize < 2) continue;
+
+    const batchMs = parseIsoMs(batch.createdAt);
+    const existing = map.get(batch.targetKey) ?? {};
+    if (
+      existing.packUpdatedAtMs === undefined ||
+      batchMs > existing.packUpdatedAtMs
+    ) {
+      existing.orderMode = 'BOX';
+      existing.boxSize = parsedSize;
+      existing.packUpdatedAtMs = batchMs;
+      map.set(batch.targetKey, existing);
+    }
+  }
+
+  return map;
+}
+
+export function resolveEffectiveTargetPackMode(params: {
+  targetKey?: string | null;
+  trackingMode?: StockTrackingMode | null;
+  crossDevicePref?: CrossDeviceTargetPref | null;
+}): { orderMode: RestockOrderMode; boxSize: number } {
+  if (params.trackingMode !== 'PACKAGED_VARIANT') {
+    return { orderMode: 'SINGLE', boxSize: 12 };
+  }
+
+  const local = loadLocalBoxPreferenceRecord(params.targetKey);
+  const remote = params.crossDevicePref;
+  const hasRemote = Boolean(remote && remote.orderMode !== undefined);
+
+  const fromLocal = (): { orderMode: RestockOrderMode; boxSize: number } =>
+    local.value && local.value > 1
+      ? { orderMode: 'BOX', boxSize: local.value }
+      : { orderMode: 'SINGLE', boxSize: 12 };
+
+  const fromRemote = (): { orderMode: RestockOrderMode; boxSize: number } =>
+    remote?.orderMode === 'BOX' && remote.boxSize && remote.boxSize > 1
+      ? { orderMode: 'BOX', boxSize: remote.boxSize }
+      : { orderMode: 'SINGLE', boxSize: 12 };
+
+  if (local.hasEntry && hasRemote) {
+    return local.updatedAtMs >= (remote?.packUpdatedAtMs ?? 0)
+      ? fromLocal()
+      : fromRemote();
+  }
+  if (local.hasEntry) return fromLocal();
+  if (hasRemote) return fromRemote();
+  return { orderMode: 'SINGLE', boxSize: 12 };
+}
+
+interface LocalDeptPrefRecord {
+  hasEntry: boolean;
+  value: StoreDepartment | null;
+  updatedAtMs: number;
+}
+
+function loadLocalDepartmentRecord(targetKey?: string | null): LocalDeptPrefRecord {
+  if (!targetKey || typeof window === 'undefined') {
+    return { hasEntry: false, value: null, updatedAtMs: 0 };
+  }
+  try {
+    const raw = window.localStorage.getItem(`${DEPT_STORAGE_PREFIX}${targetKey}`);
+    if (!raw) return { hasEntry: false, value: null, updatedAtMs: 0 };
+    if (raw.startsWith('{')) {
+      const parsed = JSON.parse(raw) as { value?: unknown; updatedAtMs?: unknown };
+      const val =
+        parsed.value === 'KIRANAM' ||
+        parsed.value === 'GENERAL' ||
+        parsed.value === 'POOJA'
+          ? parsed.value
+          : null;
+      const ts =
+        typeof parsed.updatedAtMs === 'number' && Number.isFinite(parsed.updatedAtMs)
+          ? parsed.updatedAtMs
+          : 0;
+      return { hasEntry: val !== null, value: val, updatedAtMs: ts };
+    }
+    if (raw === 'KIRANAM' || raw === 'GENERAL' || raw === 'POOJA') {
+      return { hasEntry: true, value: raw, updatedAtMs: 0 };
+    }
+    return { hasEntry: false, value: null, updatedAtMs: 0 };
+  } catch {
+    return { hasEntry: false, value: null, updatedAtMs: 0 };
+  }
+}
+
+export function loadSavedDepartment(targetKey?: string | null): StoreDepartment | null {
+  return loadLocalDepartmentRecord(targetKey).value;
+}
+
+export function saveDepartmentPreference(targetKey: string, department: StoreDepartment): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      `${DEPT_STORAGE_PREFIX}${targetKey}`,
+      JSON.stringify({ value: department, updatedAtMs: Date.now() })
+    );
+  } catch {
+    // ignore storage quota/privacy failures
+  }
+}
+
+export function resolveProductDepartment(params: {
+  targetKey?: string | null;
+  productName: string;
+  category?: string;
+  crossDevicePref?: CrossDeviceTargetPref | null;
+}): StoreDepartment {
+  const local = loadLocalDepartmentRecord(params.targetKey);
+  const remote = params.crossDevicePref;
+  const hasRemote = Boolean(remote && remote.department);
+
+  if (local.hasEntry && local.value && hasRemote && remote?.department) {
+    return local.updatedAtMs >= (remote.departmentUpdatedAtMs ?? 0)
+      ? local.value
+      : remote.department;
+  }
+  if (local.hasEntry && local.value) return local.value;
+  if (hasRemote && remote?.department) return remote.department;
+
+  const cat = (params.category || '').trim().toLowerCase();
+  const name = params.productName || '';
+
+  if (cat === 'pooja-religious' || POOJA_KEYWORD_REGEX.test(name)) {
+    return 'POOJA';
+  }
+  if (KIRANAM_CATEGORIES.has(cat)) {
+    return 'KIRANAM';
+  }
+  if (!NON_KIRANAM_STRICT_CATEGORIES.has(cat) && KIRANAM_KEYWORD_REGEX.test(name)) {
+    return 'KIRANAM';
+  }
+  return 'GENERAL';
+}
+
+export function resolveRestockItemDepartment(
+  item: Pick<RestockOrderItem, 'department' | 'targetKey' | 'productName'>,
+  matchingTarget?: Pick<InventoryTargetInfo, 'category'> | null
+): StoreDepartment {
+  if (item.department === 'KIRANAM' || item.department === 'GENERAL' || item.department === 'POOJA') {
+    return item.department;
+  }
+  return resolveProductDepartment({
+    targetKey: item.targetKey,
+    productName: item.productName,
+    category: matchingTarget?.category,
+  });
+}
+
+export function formatRestockOrderWhatsappText(
+  items: RestockOrderItem[],
+  targets?: Pick<InventoryTargetInfo, 'targetKey' | 'sellingPricePerUnit' | 'mrpPerUnit' | 'category'>[],
+  departmentFilter: StoreDepartment | 'ALL' = 'ALL'
+): string {
+  const openItems = items.filter((i) => i.status === 'PENDING' || i.status === 'PARTIAL');
+  if (openItems.length === 0) return 'No pending items on restock list.';
+
+  const targetByKey = targets
+    ? new Map(targets.map((t) => [t.targetKey, t]))
+    : null;
+
+  const formatDetail = (item: RestockOrderItem): string => {
+    const { remainingBaseQty, remainingUnits } = getRestockOrderRemainingUnits(item);
+    const matchingTarget = targetByKey?.get(item.targetKey);
+    const resolvedMrp = item.mrp ?? matchingTarget?.mrpPerUnit ?? null;
+    const resolvedSelling =
+      item.sellingPrice ?? matchingTarget?.sellingPricePerUnit ?? null;
+    const displayPrice =
+      resolvedMrp !== null && resolvedMrp > 0 ? resolvedMrp : resolvedSelling;
+
+    const pricePart =
+      displayPrice !== null && displayPrice !== undefined && Number.isFinite(displayPrice)
+        ? `MRP ₹${Number.isInteger(displayPrice) ? displayPrice : roundMoney(displayPrice)}${
+            item.trackingMode === 'LOOSE_BULK' ? `/${item.unit}` : ''
+          }`
+        : null;
+
+    const details: string[] = [];
+    if (pricePart) details.push(pricePart);
+    if (item.variantLabel) details.push(item.variantLabel);
+
+    const qtyText =
+      item.orderMode === 'BOX' && item.boxSize > 1
+        ? `${remainingUnits} ${remainingUnits === 1 ? 'box' : 'boxes'} (${remainingBaseQty} ${item.unit})`
+        : `${remainingBaseQty} ${item.unit}`;
+    details.push(qtyText);
+
+    const supplierSuffix = item.supplierName ? ` [${item.supplierName}]` : '';
+    return `${details.join(' - ')}${supplierSuffix}`;
+  };
+
+  const formatGroupedItems = (deptItems: RestockOrderItem[]): string => {
+    const groups: { key: string; productName: string; detailLines: string[] }[] = [];
+    const indexByKey = new Map<string, number>();
+
+    for (const item of deptItems) {
+      const key = item.productName.trim().toLowerCase();
+      const detail = formatDetail(item);
+      const existingIdx = indexByKey.get(key);
+      if (existingIdx !== undefined) {
+        groups[existingIdx].detailLines.push(detail);
+      } else {
+        indexByKey.set(key, groups.length);
+        groups.push({ key, productName: item.productName.trim(), detailLines: [detail] });
+      }
+    }
+
+    return groups
+      .map((grp, idx) => {
+        if (grp.detailLines.length === 1) {
+          return `${idx + 1}. ${grp.productName} - ${grp.detailLines[0]}`;
+        }
+        return `${idx + 1}. ${grp.productName}:\n${grp.detailLines
+          .map((d) => `   • ${d}`)
+          .join('\n')}`;
+      })
+      .join('\n');
+  };
+
+  if (departmentFilter !== 'ALL') {
+    const deptItems = openItems.filter(
+      (item) =>
+        resolveRestockItemDepartment(item, targetByKey?.get(item.targetKey)) ===
+        departmentFilter
+    );
+    const label =
+      departmentFilter === 'KIRANAM'
+        ? 'Kiranam'
+        : departmentFilter === 'GENERAL'
+        ? 'General'
+        : 'Pooja';
+    if (deptItems.length === 0) return `No pending ${label} items on restock list.`;
+    return `${label} Restock Order List:\n${formatGroupedItems(deptItems)}`;
+  }
+
+  const sections: { key: StoreDepartment; title: string }[] = [
+    { key: 'KIRANAM', title: '🌾 KIRANAM ORDER LIST' },
+    { key: 'GENERAL', title: '🧴 GENERAL ORDER LIST' },
+    { key: 'POOJA', title: '🪔 POOJA ORDER LIST' },
+  ];
+
+  const blocks = sections
+    .map((sec) => {
+      const deptItems = openItems.filter(
+        (item) =>
+          resolveRestockItemDepartment(item, targetByKey?.get(item.targetKey)) ===
+          sec.key
+      );
+      if (deptItems.length === 0) return null;
+      return `${sec.title}:\n${formatGroupedItems(deptItems)}`;
+    })
+    .filter((b): b is string => b !== null);
+
+  return blocks.join('\n\n');
 }

@@ -1,16 +1,22 @@
 import assert from 'node:assert/strict';
 import {
+  applyRestockOrderReceipt,
+  buildCrossDeviceTargetPrefs,
   buildSalesReport,
   calculateBatchPreview,
   computeTargetLiveStock,
   computeVariantUnitMetrics,
   convertQtyToBulkUnit,
+  formatRestockOrderWhatsappText,
   getInventoryTargetsFromGroups,
+  getRestockOrderRemainingUnits,
   recomputeTargetBatchChain,
+  resolveEffectiveTargetPackMode,
+  resolveProductDepartment,
   resolveRestockBoxCalculation,
 } from '../src/lib/inventoryUtils';
 import { groupProductsByName } from '../src/lib/utils';
-import { Order, Product, ProductCostSummary, StockBatch } from '../src/types';
+import { Order, Product, ProductCostSummary, RestockOrderItem, StockBatch } from '../src/types';
 
 function makeProduct(overrides: Partial<Product>): Product {
   return {
@@ -524,6 +530,329 @@ test('10. Box / Sheet restock multiplier converts boxes and box/total cost accur
   });
   assert.equal(unitCalc.effectiveQuantity, 6);
   assert.equal(unitCalc.effectiveUnitCost, 34);
+});
+
+test('11. Restock Order receipt math handles full, partial, and force-completed deliveries', () => {
+  // Ordered 2 boxes (24 packs), supplier brings 1 box (12 packs)
+  const partial1 = applyRestockOrderReceipt({
+    orderedBaseQty: 24,
+    receivedBaseQtyBefore: 0,
+    newlyReceivedBaseQty: 12,
+  });
+  assert.equal(partial1.receivedBaseQtyAfter, 12);
+  assert.equal(partial1.remainingBaseQty, 12);
+  assert.equal(partial1.status, 'PARTIAL');
+
+  // Remaining 1 box delivered next -> COMPLETED
+  const partial2 = applyRestockOrderReceipt({
+    orderedBaseQty: 24,
+    receivedBaseQtyBefore: partial1.receivedBaseQtyAfter,
+    newlyReceivedBaseQty: 12,
+  });
+  assert.equal(partial2.receivedBaseQtyAfter, 24);
+  assert.equal(partial2.remainingBaseQty, 0);
+  assert.equal(partial2.status, 'COMPLETED');
+
+  // Ordered 24, delivered 18, marked completed anyway
+  const forced = applyRestockOrderReceipt({
+    orderedBaseQty: 24,
+    receivedBaseQtyBefore: 0,
+    newlyReceivedBaseQty: 18,
+    forceComplete: true,
+  });
+  assert.equal(forced.receivedBaseQtyAfter, 18);
+  assert.equal(forced.remainingBaseQty, 6);
+  assert.equal(forced.status, 'COMPLETED');
+
+  const rem = getRestockOrderRemainingUnits({
+    orderedBaseQty: 24,
+    receivedBaseQty: 12,
+    orderMode: 'BOX',
+    boxSize: 12,
+  });
+  assert.equal(rem.remainingBaseQty, 12);
+  assert.equal(rem.remainingUnits, 1);
+});
+
+test('12. WhatsApp checklist formatter skips completed items and shows remaining boxes/units', () => {
+  const sampleItems: RestockOrderItem[] = [
+    {
+      id: 'r1',
+      targetKey: 'p_gg',
+      productId: 'p_gg',
+      groupId: 'grp_gg',
+      productName: 'Good Day Biscuits',
+      variantLabel: '50 g',
+      trackingMode: 'PACKAGED_VARIANT',
+      unit: 'pack',
+      department: 'GENERAL',
+      mrp: 5,
+      sellingPrice: 5,
+      orderMode: 'BOX',
+      boxSize: 12,
+      orderedUnits: 2,
+      orderedBaseQty: 24,
+      receivedBaseQty: 12,
+      totalPaidAmount: 108,
+      status: 'PARTIAL',
+      supplierName: 'Ramesh Traders',
+      createdAt: '2026-12-08T10:00:00.000Z',
+      updatedAt: '2026-12-08T11:00:00.000Z',
+    },
+    {
+      id: 'r2',
+      targetKey: 'loose_sugar',
+      groupId: 'grp_sugar',
+      productName: 'Sugar',
+      variantLabel: 'Loose Bulk (kg)',
+      trackingMode: 'LOOSE_BULK',
+      unit: 'kg',
+      department: 'KIRANAM',
+      orderMode: 'SINGLE',
+      boxSize: 1,
+      orderedUnits: 5,
+      orderedBaseQty: 5,
+      receivedBaseQty: 0,
+      totalPaidAmount: 0,
+      status: 'PENDING',
+      createdAt: '2026-12-08T10:05:00.000Z',
+      updatedAt: '2026-12-08T10:05:00.000Z',
+    },
+    {
+      id: 'r_pooja',
+      targetKey: 'p_camphor',
+      groupId: 'grp_camphor',
+      productName: 'Cycle Pure Camphor',
+      variantLabel: '50 g',
+      trackingMode: 'PACKAGED_VARIANT',
+      unit: 'pack',
+      department: 'POOJA',
+      mrp: 50,
+      sellingPrice: 50,
+      orderMode: 'SINGLE',
+      boxSize: 1,
+      orderedUnits: 3,
+      orderedBaseQty: 3,
+      receivedBaseQty: 0,
+      totalPaidAmount: 0,
+      status: 'PENDING',
+      createdAt: '2026-12-08T10:06:00.000Z',
+      updatedAt: '2026-12-08T10:06:00.000Z',
+    },
+    {
+      id: 'r3',
+      targetKey: 'p_done',
+      groupId: 'grp_salt',
+      productName: 'Salt',
+      variantLabel: '1 kg',
+      trackingMode: 'PACKAGED_VARIANT',
+      unit: 'pack',
+      department: 'KIRANAM',
+      orderMode: 'SINGLE',
+      boxSize: 1,
+      orderedUnits: 10,
+      orderedBaseQty: 10,
+      receivedBaseQty: 10,
+      totalPaidAmount: 200,
+      status: 'COMPLETED',
+      createdAt: '2026-12-08T09:00:00.000Z',
+      updatedAt: '2026-12-08T10:00:00.000Z',
+    },
+  ];
+
+  const groupedText = formatRestockOrderWhatsappText(
+    sampleItems,
+    [{ targetKey: 'loose_sugar', sellingPricePerUnit: 46, mrpPerUnit: 52 }],
+    'ALL'
+  );
+  assert.equal(groupedText.includes('Salt'), false);
+  assert.equal(groupedText.includes('KIRANAM ORDER LIST'), true);
+  assert.equal(groupedText.includes('GENERAL ORDER LIST'), true);
+  assert.equal(groupedText.includes('POOJA ORDER LIST'), true);
+  assert.equal(groupedText.includes('1. Sugar - MRP ₹52/kg - Loose Bulk (kg) - 5 kg'), true);
+  assert.equal(groupedText.includes('1. Good Day Biscuits - MRP ₹5 - 50 g - 1 box (12 pack) [Ramesh Traders]'), true);
+  assert.equal(groupedText.includes('1. Cycle Pure Camphor - MRP ₹50 - 50 g - 3 pack'), true);
+
+  const kiranamOnly = formatRestockOrderWhatsappText(
+    sampleItems,
+    [{ targetKey: 'loose_sugar', sellingPricePerUnit: 46, mrpPerUnit: 52 }],
+    'KIRANAM'
+  );
+  assert.equal(kiranamOnly.includes('Good Day'), false);
+  assert.equal(kiranamOnly.includes('Camphor'), false);
+  assert.equal(kiranamOnly.includes('Kiranam Restock Order List:'), true);
+  assert.equal(kiranamOnly.includes('1. Sugar - MRP ₹52/kg - Loose Bulk (kg) - 5 kg'), true);
+
+  // Multi-variant grouping (Option A bullet sub-lines)
+  const medimixVariants: RestockOrderItem[] = [
+    {
+      ...sampleItems[0],
+      id: 'm1',
+      targetKey: 'v_m125',
+      productName: 'Medimix Classic Ayurvedic Soap',
+      variantLabel: '125 g',
+      mrp: 52,
+      orderMode: 'SINGLE',
+      boxSize: 1,
+      orderedUnits: 3,
+      orderedBaseQty: 3,
+      receivedBaseQty: 0,
+      supplierName: undefined,
+    },
+    {
+      ...sampleItems[0],
+      id: 'm2',
+      targetKey: 'v_m75',
+      productName: 'Medimix Classic Ayurvedic Soap',
+      variantLabel: '75 g',
+      mrp: 37,
+      orderMode: 'SINGLE',
+      boxSize: 1,
+      orderedUnits: 3,
+      orderedBaseQty: 3,
+      receivedBaseQty: 0,
+      supplierName: undefined,
+    },
+    sampleItems[0],
+  ];
+  const groupedVariantsText = formatRestockOrderWhatsappText(medimixVariants, undefined, 'GENERAL');
+  assert.equal(
+    groupedVariantsText.includes(
+      '1. Medimix Classic Ayurvedic Soap:\n   • MRP ₹52 - 125 g - 3 pack\n   • MRP ₹37 - 75 g - 3 pack'
+    ),
+    true
+  );
+  assert.equal(
+    groupedVariantsText.includes('2. Good Day Biscuits - MRP ₹5 - 50 g - 1 box (12 pack) [Ramesh Traders]'),
+    true
+  );
+});
+
+test('13. Smart department resolver separates Kiranam staples, Pooja items, and General FMCG', () => {
+  assert.equal(
+    resolveProductDepartment({ productName: 'Bombay Rava', category: 'packaged-foods' }),
+    'KIRANAM'
+  );
+  assert.equal(
+    resolveProductDepartment({ productName: 'Aashirvaad Shudh Chakki Atta', category: 'packaged-foods' }),
+    'KIRANAM'
+  );
+  assert.equal(
+    resolveProductDepartment({ productName: 'Sunflower Oil', category: 'oils' }),
+    'KIRANAM'
+  );
+  assert.equal(
+    resolveProductDepartment({ productName: 'Cycle Pure Camphor', category: 'packaged-foods' }),
+    'POOJA'
+  );
+  assert.equal(
+    resolveProductDepartment({ productName: 'Mangaldeep Agarbatti', category: 'pooja-religious' }),
+    'POOJA'
+  );
+  // Hair Oil in personal-care must stay GENERAL (not confused with cooking oil)
+  assert.equal(
+    resolveProductDepartment({ productName: 'Parachute Coconut Hair Oil', category: 'personal-care' }),
+    'GENERAL'
+  );
+  assert.equal(
+    resolveProductDepartment({ productName: 'Medimix Classic Ayurvedic Soap', category: 'personal-care' }),
+    'GENERAL'
+  );
+});
+
+test('14. Cross-device Firestore memory derives latest department and Box/Single mode', () => {
+  const historyOrders: RestockOrderItem[] = [
+    {
+      id: 'old_gg',
+      targetKey: 'variant:gg',
+      groupId: 'grp_gg',
+      productName: 'Good Day Biscuits',
+      variantLabel: '35 g',
+      trackingMode: 'PACKAGED_VARIANT',
+      unit: 'pack',
+      department: 'GENERAL',
+      orderMode: 'SINGLE',
+      boxSize: 1,
+      orderedUnits: 5,
+      orderedBaseQty: 5,
+      receivedBaseQty: 5,
+      totalPaidAmount: 22,
+      status: 'COMPLETED',
+      createdAt: '2026-12-01T10:00:00.000Z',
+      updatedAt: '2026-12-01T10:00:00.000Z',
+    },
+    {
+      id: 'new_gg',
+      targetKey: 'variant:gg',
+      groupId: 'grp_gg',
+      productName: 'Good Day Biscuits',
+      variantLabel: '35 g',
+      trackingMode: 'PACKAGED_VARIANT',
+      unit: 'pack',
+      department: 'KIRANAM', // overridden by user later
+      orderMode: 'BOX',
+      boxSize: 12,
+      orderedUnits: 2,
+      orderedBaseQty: 24,
+      receivedBaseQty: 24,
+      totalPaidAmount: 108,
+      status: 'COMPLETED',
+      createdAt: '2026-12-05T10:00:00.000Z',
+      updatedAt: '2026-12-06T10:00:00.000Z',
+    },
+  ];
+
+  const batchWithBoxNote: StockBatch = {
+    id: 'b_ariel',
+    targetKey: 'variant:ariel',
+    trackingMode: 'PACKAGED_VARIANT',
+    productId: 'ariel',
+    groupId: 'grp_ariel',
+    productName: 'Ariel Sachet',
+    variantLabel: '65 g',
+    unit: 'pack',
+    entryType: 'RESTOCK',
+    quantityAdded: 24,
+    costPrice: 8.5,
+    totalCost: 204,
+    previousCostPrice: null,
+    costChangeAmount: null,
+    costChangePercent: null,
+    expectedBefore: 0,
+    actualRemainingBefore: 0,
+    impliedOfflineSold: 0,
+    stockAfter: 24,
+    notes: '2 boxes × 12',
+    createdAt: '2026-12-07T09:00:00.000Z',
+  };
+
+  const prefs = buildCrossDeviceTargetPrefs(historyOrders, [batchWithBoxNote]);
+
+  // Newer Firestore order wins (no localStorage needed on new device)
+  const ggPack = resolveEffectiveTargetPackMode({
+    targetKey: 'variant:gg',
+    trackingMode: 'PACKAGED_VARIANT',
+    crossDevicePref: prefs.get('variant:gg'),
+  });
+  assert.equal(ggPack.orderMode, 'BOX');
+  assert.equal(ggPack.boxSize, 12);
+
+  const ggDept = resolveProductDepartment({
+    targetKey: 'variant:gg',
+    productName: 'Good Day Biscuits',
+    category: 'biscuits-snacks',
+    crossDevicePref: prefs.get('variant:gg'),
+  });
+  assert.equal(ggDept, 'KIRANAM');
+
+  // Batch note fallback also syncs box size across devices
+  const arielPack = resolveEffectiveTargetPackMode({
+    targetKey: 'variant:ariel',
+    trackingMode: 'PACKAGED_VARIANT',
+    crossDevicePref: prefs.get('variant:ariel'),
+  });
+  assert.equal(arielPack.orderMode, 'BOX');
+  assert.equal(arielPack.boxSize, 12);
 });
 
 console.log(`\nALL ${passed} INVENTORY TESTS PASSED`);

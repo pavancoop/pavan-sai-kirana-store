@@ -1,47 +1,24 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import { Order, Product, ProductCostSummary, StockBatch, StockEntryType } from '@/types';
+import { Order, Product, ProductCostSummary, RestockOrderItem, StockBatch, StockEntryType } from '@/types';
 import {
+  BOX_SIZE_PRESETS,
   calculateBatchPreview,
   computeTargetLiveStock,
+  CrossDeviceTargetPref,
+  getRestockOrderRemainingUnits,
   InventoryTargetInfo,
+  resolveEffectiveTargetPackMode,
   resolveRestockBoxCalculation,
   RestockCostInputMode,
   roundMoney,
   roundQty,
+  saveBoxSizePreference,
 } from '@/lib/inventoryUtils';
 import { recordStockEntry } from '@/lib/inventoryService';
+import { recordRestockOrderDelivery } from '@/lib/restockListService';
 import { formatPriceDecimal } from '@/lib/utils';
-
-const BOX_SIZE_STORAGE_PREFIX = 'psk_restock_box_size_v1:';
-const BOX_SIZE_PRESETS = [3, 6, 10, 12, 24];
-
-function loadSavedBoxSize(targetKey?: string | null): number | null {
-  if (!targetKey || typeof window === 'undefined') return null;
-  try {
-    const raw = window.localStorage.getItem(`${BOX_SIZE_STORAGE_PREFIX}${targetKey}`);
-    if (!raw) return null;
-    const parsed = parseInt(raw, 10);
-    return Number.isFinite(parsed) && parsed > 1 ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function saveBoxSizePreference(targetKey: string, boxSize: number | null) {
-  if (typeof window === 'undefined') return;
-  try {
-    const key = `${BOX_SIZE_STORAGE_PREFIX}${targetKey}`;
-    if (boxSize && boxSize > 1) {
-      window.localStorage.setItem(key, String(boxSize));
-    } else {
-      window.localStorage.removeItem(key);
-    }
-  } catch {
-    // ignore storage quota/privacy failures
-  }
-}
 
 interface QuickRestockModalProps {
   targets: InventoryTargetInfo[];
@@ -49,7 +26,9 @@ interface QuickRestockModalProps {
   orders: Order[];
   productsById: Map<string, Product>;
   costSummaries: Map<string, ProductCostSummary>;
+  savedTargetPrefs?: Map<string, CrossDeviceTargetPref>;
   initialTarget?: InventoryTargetInfo | null;
+  receivingOrderItem?: RestockOrderItem | null;
   initialSearch?: string;
   initialEntryType?: StockEntryType;
   onClose: () => void;
@@ -62,27 +41,67 @@ export default function QuickRestockModal({
   orders,
   productsById,
   costSummaries,
+  savedTargetPrefs,
   initialTarget = null,
+  receivingOrderItem = null,
   initialSearch = '',
   initialEntryType = 'RESTOCK',
   onClose,
   onSaved,
 }: QuickRestockModalProps) {
-  const [selectedTarget, setSelectedTarget] = useState<InventoryTargetInfo | null>(initialTarget);
+  const resolvedInitialTarget =
+    initialTarget ??
+    (receivingOrderItem
+      ? targets.find((t) => t.targetKey === receivingOrderItem.targetKey) ?? null
+      : null);
+
+  const [selectedTarget, setSelectedTarget] = useState<InventoryTargetInfo | null>(
+    resolvedInitialTarget
+  );
   const [searchQuery, setSearchQuery] = useState(initialSearch);
-  const [entryType, setEntryType] = useState<StockEntryType>(initialEntryType);
+  const [entryType, setEntryType] = useState<StockEntryType>(
+    receivingOrderItem ? 'RESTOCK' : initialEntryType
+  );
 
-  const initialSavedBox = loadSavedBoxSize(initialTarget?.targetKey);
-  const canInitialUseBox = initialTarget?.trackingMode === 'PACKAGED_VARIANT' && initialSavedBox !== null;
+  const initialEffectivePack = resolveEffectiveTargetPackMode({
+    targetKey: resolvedInitialTarget?.targetKey,
+    trackingMode: resolvedInitialTarget?.trackingMode,
+    crossDevicePref: resolvedInitialTarget
+      ? savedTargetPrefs?.get(resolvedInitialTarget.targetKey)
+      : null,
+  });
+  const isOrderBox =
+    Boolean(receivingOrderItem) &&
+    receivingOrderItem?.orderMode === 'BOX' &&
+    resolvedInitialTarget?.trackingMode === 'PACKAGED_VARIANT';
+  const canInitialUseBox =
+    isOrderBox ||
+    (!receivingOrderItem && initialEffectivePack.orderMode === 'BOX');
+
+  const initialRemaining = receivingOrderItem
+    ? getRestockOrderRemainingUnits(receivingOrderItem)
+    : null;
+
   const [packMode, setPackMode] = useState<'SINGLE' | 'BOX'>(canInitialUseBox ? 'BOX' : 'SINGLE');
-  const [boxSizeStr, setBoxSizeStr] = useState(String(initialSavedBox ?? 12));
+  const [boxSizeStr, setBoxSizeStr] = useState(
+    isOrderBox && receivingOrderItem && receivingOrderItem.boxSize > 1
+      ? String(receivingOrderItem.boxSize)
+      : String(initialEffectivePack.boxSize)
+  );
 
-  const [quantityStr, setQuantityStr] = useState(canInitialUseBox ? '1' : '');
+  const [quantityStr, setQuantityStr] = useState(
+    initialRemaining && initialRemaining.remainingUnits > 0
+      ? String(initialRemaining.remainingUnits)
+      : canInitialUseBox
+      ? '1'
+      : ''
+  );
   const [costMode, setCostMode] = useState<RestockCostInputMode>('TOTAL');
   const [costInputStr, setCostInputStr] = useState('');
   const [remainingStr, setRemainingStr] = useState('0'); // Default 0 as requested
-  const [supplierName, setSupplierName] = useState('');
+  const [supplierName, setSupplierName] = useState(receivingOrderItem?.supplierName ?? '');
   const [notes, setNotes] = useState('');
+  const [forceCompleteOrder, setForceCompleteOrder] = useState(false);
 
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -175,10 +194,14 @@ export default function QuickRestockModal({
     setSearchQuery('');
     setError(null);
     setRemainingStr('0');
-    const saved = target.trackingMode === 'PACKAGED_VARIANT' ? loadSavedBoxSize(target.targetKey) : null;
-    if (saved) {
+    const resolvedPack = resolveEffectiveTargetPackMode({
+      targetKey: target.targetKey,
+      trackingMode: target.trackingMode,
+      crossDevicePref: savedTargetPrefs?.get(target.targetKey),
+    });
+    if (resolvedPack.orderMode === 'BOX') {
       setPackMode('BOX');
-      setBoxSizeStr(String(saved));
+      setBoxSizeStr(String(resolvedPack.boxSize));
       if (!quantityStr.trim()) setQuantityStr('1');
       setCostMode('TOTAL');
     } else {
@@ -233,6 +256,16 @@ export default function QuickRestockModal({
         supplierName,
         notes: effectiveNotes,
       });
+      if (receivingOrderItem && isPurchaseEntry && parsedQty > 0) {
+        const billPaidAmount =
+          effectiveUnitCost !== null ? roundMoney(effectiveUnitCost * parsedQty) : 0;
+        await recordRestockOrderDelivery({
+          orderItemId: receivingOrderItem.id,
+          newlyReceivedBaseQty: parsedQty,
+          billPaidAmount,
+          forceComplete: forceCompleteOrder,
+        });
+      }
       if (supportsBoxMode) {
         saveBoxSizePreference(selectedTarget.targetKey, isBoxMode ? effectiveBoxMultiplier : null);
       }
@@ -267,10 +300,16 @@ export default function QuickRestockModal({
         <div className="flex items-center justify-between p-4 sm:p-5 border-b border-[#E2E8F0] bg-white">
           <div>
             <h2 className="text-lg sm:text-xl font-extrabold text-[#0F172A]">
-              {isPurchaseEntry ? 'Add / Restock Inventory' : 'Stock Count / Adjustment'}
+              {receivingOrderItem
+                ? 'Receive Order List Delivery'
+                : isPurchaseEntry
+                ? 'Add / Restock Inventory'
+                : 'Stock Count / Adjustment'}
             </h2>
             <p className="text-xs text-[#64748B] mt-0.5">
-              Timestamped entry — supports same-day &amp; multiple daily restocks
+              {receivingOrderItem
+                ? 'Adjust delivered quantity if needed & enter final bill paid'
+                : 'Timestamped entry — supports same-day & multiple daily restocks'}
             </p>
           </div>
           <button
@@ -287,32 +326,34 @@ export default function QuickRestockModal({
 
         <form onSubmit={handleSubmit} className="p-4 sm:p-5 overflow-y-auto space-y-4">
           {/* Entry Type Tabs */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 bg-stone-100 p-1 rounded-xl">
-            {(
-              [
-                { key: 'RESTOCK', label: '+ Restock' },
-                { key: 'SHELF_COUNT', label: 'Shelf Count' },
-                { key: 'OFFLINE_SALE', label: 'Offline Sale' },
-                { key: 'DAMAGE', label: 'Damage' },
-              ] as { key: StockEntryType; label: string }[]
-            ).map((tab) => (
-              <button
-                key={tab.key}
-                type="button"
-                onClick={() => {
-                  setEntryType(tab.key);
-                  setError(null);
-                }}
-                className={`py-1.5 px-2 rounded-lg text-xs font-bold transition-colors ${
-                  entryType === tab.key
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
+          {!receivingOrderItem && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 bg-stone-100 p-1 rounded-xl">
+              {(
+                [
+                  { key: 'RESTOCK', label: '+ Restock' },
+                  { key: 'SHELF_COUNT', label: 'Shelf Count' },
+                  { key: 'OFFLINE_SALE', label: 'Offline Sale' },
+                  { key: 'DAMAGE', label: 'Damage' },
+                ] as { key: StockEntryType; label: string }[]
+              ).map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => {
+                    setEntryType(tab.key);
+                    setError(null);
+                  }}
+                  className={`py-1.5 px-2 rounded-lg text-xs font-bold transition-colors ${
+                    entryType === tab.key
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          )}
 
           {/* Product Selector */}
           {!selectedTarget ? (
@@ -407,7 +448,7 @@ export default function QuickRestockModal({
                   )}
                 </div>
 
-                {!initialTarget && (
+                {!initialTarget && !receivingOrderItem && (
                   <button
                     type="button"
                     onClick={() => setSelectedTarget(null)}
@@ -417,6 +458,30 @@ export default function QuickRestockModal({
                   </button>
                 )}
               </div>
+
+              {receivingOrderItem && initialRemaining && (
+                <div className="p-3 bg-[#FFFBEB] border border-[#FDE68A] rounded-xl text-xs text-[#92400E] space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-bold">
+                    <span>
+                      📋 Ordered:{' '}
+                      {receivingOrderItem.orderMode === 'BOX' && receivingOrderItem.boxSize > 1
+                        ? `${receivingOrderItem.orderedUnits} boxes (${receivingOrderItem.orderedBaseQty} ${receivingOrderItem.unit})`
+                        : `${receivingOrderItem.orderedBaseQty} ${receivingOrderItem.unit}`}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-white border border-[#FDE68A] text-[#B45309]">
+                      Remaining: {initialRemaining.remainingBaseQty} {receivingOrderItem.unit}
+                    </span>
+                  </div>
+                  {receivingOrderItem.receivedBaseQty > 0 && (
+                    <div>
+                      Already received so far: <strong>{receivingOrderItem.receivedBaseQty} {receivingOrderItem.unit}</strong>
+                    </div>
+                  )}
+                  {receivingOrderItem.notes && (
+                    <div className="text-[11px] text-[#78350F]">Note: {receivingOrderItem.notes}</div>
+                  )}
+                </div>
+              )}
 
               {/* Box / Sheet Multiplier Toggle (Packaged Entries Across All Tabs) */}
               {supportsBoxMode && (
@@ -718,6 +783,36 @@ export default function QuickRestockModal({
                   />
                 </div>
               </div>
+
+              {/* Partial Delivery Notice when receiving less than remaining ordered */}
+              {receivingOrderItem &&
+                isPurchaseEntry &&
+                Number.isFinite(parsedQty) &&
+                parsedQty > 0 &&
+                roundQty(
+                  receivingOrderItem.orderedBaseQty -
+                    (receivingOrderItem.receivedBaseQty + parsedQty)
+                ) > 0.001 && (
+                  <div className="p-3 bg-[#FFF7ED] border border-[#FED7AA] rounded-xl space-y-2 text-xs">
+                    <div className="font-bold text-[#9A3412]">
+                      Partial delivery:{' '}
+                      {roundQty(
+                        receivingOrderItem.orderedBaseQty -
+                          (receivingOrderItem.receivedBaseQty + parsedQty)
+                      )}{' '}
+                      {selectedTarget.unit} will remain pending on Order List.
+                    </div>
+                    <label className="flex items-center gap-2 cursor-pointer text-[#7C2D12] font-semibold">
+                      <input
+                        type="checkbox"
+                        checked={forceCompleteOrder}
+                        onChange={(e) => setForceCompleteOrder(e.target.checked)}
+                        className="w-4 h-4 rounded border-[#FB923C] text-[#0C831F] focus:ring-[#0C831F]"
+                      />
+                      <span>Mark item Completed anyway (don&apos;t wait for remaining balance)</span>
+                    </label>
+                  </div>
+                )}
 
               {/* Live Impact Preview */}
               {preview && (

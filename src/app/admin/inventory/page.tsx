@@ -3,11 +3,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { getProducts } from '@/lib/productService';
 import { getOrders } from '@/lib/orderService';
-import { deleteStockBatch, getProductCostSummaries, getStockBatches } from '@/lib/inventoryService';
+import { getProductCostSummaries, getStockBatches, deleteStockBatch } from '@/lib/inventoryService';
+import { getRestockOrderList } from '@/lib/restockListService';
 import { isFirebaseConfigured } from '@/lib/firebase';
-import { Order, Product, ProductCostSummary, StockBatch } from '@/types';
+import { Order, Product, ProductCostSummary, RestockOrderItem, StockBatch } from '@/types';
 import { formatPriceDecimal, groupProductsByName } from '@/lib/utils';
 import {
+  buildCrossDeviceTargetPrefs,
   buildSalesReport,
   computeTargetLiveStock,
   getInventoryTargetsFromGroups,
@@ -17,8 +19,9 @@ import {
 } from '@/lib/inventoryUtils';
 import QuickRestockModal from '@/components/admin/QuickRestockModal';
 import EditBatchModal from '@/components/admin/EditBatchModal';
+import OrderListWorkspace, { OrderListSubTab } from '@/components/admin/OrderListWorkspace';
 
-type InventoryTab = 'STOCK' | 'BATCHES' | 'REPORT';
+type InventoryTab = 'STOCK' | 'BATCHES' | 'REPORT' | 'ORDER_LIST';
 type StockFilter = 'ALL' | 'TRACKED' | 'UNTRACKED' | 'LOOSE' | 'PACKAGED';
 type DatePreset = 'TODAY' | '7D' | 'MONTH' | 'ALL' | 'CUSTOM';
 type SortDir = 'asc' | 'desc';
@@ -133,7 +136,12 @@ export default function AdminInventoryPage() {
   const [reportSortKey, setReportSortKey] = useState<ReportSortKey>('totalSold');
   const [reportSortDir, setReportSortDir] = useState<SortDir>('desc');
 
-  // Quick Restock & Edit Batch Modal State
+  // Quick Restock, Order List & Edit Batch Modal State
+  const [restockOrderItems, setRestockOrderItems] = useState<RestockOrderItem[]>([]);
+  const [orderListError, setOrderListError] = useState<string | null>(null);
+  const [orderListSubTab, setOrderListSubTab] = useState<OrderListSubTab>('BUILDER');
+  const [receivingOrderItem, setReceivingOrderItem] = useState<RestockOrderItem | null>(null);
+
   const [restockModalOpen, setRestockModalOpen] = useState(false);
   const [modalInitialTarget, setModalInitialTarget] = useState<InventoryTargetInfo | null>(null);
   const [editingBatch, setEditingBatch] = useState<StockBatch | null>(null);
@@ -166,12 +174,23 @@ export default function AdminInventoryPage() {
       getStockBatches(),
       getProductCostSummaries(),
     ]);
+    let fetchedOrderItems: RestockOrderItem[] = [];
+    let fetchedOrderError: string | null = null;
+    try {
+      fetchedOrderItems = await getRestockOrderList();
+    } catch (err: unknown) {
+      console.warn('Could not load restock_lists:', err);
+      fetchedOrderError =
+        'Could not load Order List (restock_lists). Add read/write permission for `restock_lists` in Firebase Firestore Rules.';
+    }
     return {
       configured: true as const,
       fetchedProducts,
       fetchedOrders,
       fetchedBatches,
       fetchedSummaries,
+      fetchedOrderItems,
+      fetchedOrderError,
     };
   };
 
@@ -188,6 +207,8 @@ export default function AdminInventoryPage() {
       setOrders(res.fetchedOrders);
       setBatches(res.fetchedBatches);
       setCostSummaries(res.fetchedSummaries);
+      setRestockOrderItems(res.fetchedOrderItems);
+      setOrderListError(res.fetchedOrderError);
     } catch (err) {
       console.error('Failed to load inventory data:', err);
       setError('Could not load inventory data. Check Firestore permissions and try again.');
@@ -210,6 +231,8 @@ export default function AdminInventoryPage() {
         setOrders(res.fetchedOrders);
         setBatches(res.fetchedBatches);
         setCostSummaries(res.fetchedSummaries);
+        setRestockOrderItems(res.fetchedOrderItems);
+        setOrderListError(res.fetchedOrderError);
       } catch (err) {
         if (cancelled) return;
         console.error('Failed to load inventory data:', err);
@@ -227,6 +250,16 @@ export default function AdminInventoryPage() {
 
   const groups = useMemo(() => groupProductsByName(products), [products]);
   const targets = useMemo(() => getInventoryTargetsFromGroups(groups), [groups]);
+
+  const openOrderCount = useMemo(
+    () => restockOrderItems.filter((i) => i.status === 'PENDING' || i.status === 'PARTIAL').length,
+    [restockOrderItems]
+  );
+
+  const savedTargetPrefs = useMemo(
+    () => buildCrossDeviceTargetPrefs(restockOrderItems, batches),
+    [restockOrderItems, batches]
+  );
 
   const stockRows = useMemo(() => {
     return targets.map((target) => {
@@ -581,6 +614,18 @@ export default function AdminInventoryPage() {
           <button
             type="button"
             onClick={() => {
+              setOrderListSubTab('BUILDER');
+              setActiveTab('ORDER_LIST');
+            }}
+            className="px-4 py-2 bg-[#FFFBEB] border border-[#FCD34D] hover:bg-[#FEF3C7] text-[#B45309] text-sm font-extrabold rounded-full shadow-2xs flex items-center gap-1.5"
+          >
+            <span>📋</span>
+            <span>Build Order List</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setReceivingOrderItem(null);
               setModalInitialTarget(null);
               setRestockModalOpen(true);
             }}
@@ -650,21 +695,27 @@ export default function AdminInventoryPage() {
         {(
           [
             { key: 'STOCK', label: 'Stock & Quick Restock' },
+            { key: 'ORDER_LIST', label: '📋 Order List', badge: openOrderCount },
             { key: 'BATCHES', label: 'Batch & Price Comparison' },
             { key: 'REPORT', label: 'Monthly & Custom Sales' },
-          ] as { key: InventoryTab; label: string }[]
+          ] as { key: InventoryTab; label: string; badge?: number }[]
         ).map((tab) => (
           <button
             key={tab.key}
             type="button"
             onClick={() => setActiveTab(tab.key)}
-            className={`pb-3 text-sm font-extrabold transition-colors border-b-2 ${
+            className={`pb-3 text-sm font-extrabold transition-colors border-b-2 inline-flex items-center gap-2 ${
               activeTab === tab.key
                 ? 'border-[#0C831F] text-[#0F172A]'
                 : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
             }`}
           >
-            {tab.label}
+            <span>{tab.label}</span>
+            {typeof tab.badge === 'number' && tab.badge > 0 && (
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-black bg-[#FEF3C7] text-[#B45309] border border-[#FDE68A]">
+                {tab.badge}
+              </span>
+            )}
           </button>
         ))}
       </div>
@@ -866,28 +917,31 @@ export default function AdminInventoryPage() {
                           )}
                         </td>
 
-                        <td className="p-3.5 text-right space-x-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setModalInitialTarget(target);
-                              setRestockModalOpen(true);
-                            }}
-                            className="px-3 py-1.5 bg-white border border-[#0C831F] text-[#0C831F] hover:bg-[#ECFDF5] rounded-lg text-xs font-extrabold transition-colors"
-                          >
-                            + Restock
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedBatchTargetKey(target.targetKey);
-                              setBatchSearch('');
-                              setActiveTab('BATCHES');
-                            }}
-                            className="px-2.5 py-1.5 bg-white border border-[#E2E8F0] hover:bg-[#F8FAFC] text-[#0F172A] rounded-lg text-xs font-bold"
-                          >
-                            History
-                          </button>
+                        <td className="p-3.5 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReceivingOrderItem(null);
+                                setModalInitialTarget(target);
+                                setRestockModalOpen(true);
+                              }}
+                              className="px-3 py-1.5 bg-white border border-[#0C831F] text-[#0C831F] hover:bg-[#ECFDF5] rounded-lg text-xs font-extrabold transition-colors"
+                            >
+                              + Restock
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedBatchTargetKey(target.targetKey);
+                                setBatchSearch('');
+                                setActiveTab('BATCHES');
+                              }}
+                              className="px-2.5 py-1.5 bg-white border border-[#E2E8F0] hover:bg-[#F8FAFC] text-[#0F172A] rounded-lg text-xs font-bold"
+                            >
+                              History
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))
@@ -1379,6 +1433,25 @@ export default function AdminInventoryPage() {
         </div>
       )}
 
+      {/* TAB 4: RESTOCK ORDER LIST */}
+      {activeTab === 'ORDER_LIST' && (
+        <OrderListWorkspace
+          stockRows={stockRows}
+          targets={targets}
+          restockOrderItems={restockOrderItems}
+          savedTargetPrefs={savedTargetPrefs}
+          orderListError={orderListError}
+          subTab={orderListSubTab}
+          onSubTabChange={setOrderListSubTab}
+          onReceiveOrderItem={(item, matchingTarget) => {
+            setReceivingOrderItem(item);
+            setModalInitialTarget(matchingTarget);
+            setRestockModalOpen(true);
+          }}
+          onRefresh={loadAllData}
+        />
+      )}
+
       {restockModalOpen && (
         <QuickRestockModal
           targets={targets}
@@ -1386,10 +1459,13 @@ export default function AdminInventoryPage() {
           orders={orders}
           productsById={productsById}
           costSummaries={costSummaries}
+          savedTargetPrefs={savedTargetPrefs}
           initialTarget={modalInitialTarget}
+          receivingOrderItem={receivingOrderItem}
           onClose={() => {
             setRestockModalOpen(false);
             setModalInitialTarget(null);
+            setReceivingOrderItem(null);
           }}
           onSaved={loadAllData}
         />
